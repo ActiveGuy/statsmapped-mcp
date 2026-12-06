@@ -1,10 +1,12 @@
 """
-Tests `client.py`'s 5 tool functions against the REAL live StatsMapped API
-(https://statsmapped.com, or STATSMAPPED_MCP_BASE_URL if set) -- this package
-has no database or source-code access of its own to test against, only the
-public HTTPS API every other client also uses, so that is what "real" means
-here. All calls are read-only GETs against an already-public, unauthenticated
-API; nothing here writes anything or needs a key.
+#5577: tests client.py's tool functions against an IN-PROCESS FAKE of the StatsMapped API (FakeAPI below, installed in place
+of httpx.Client), so the test needs no network and runs in a fast tier. The fake answers the same routes the live API does
+(/{country}/api/v1/..., /{country}/api/events) with canned, minimal bodies in the live shapes, and returns the live error
+statuses (404 unknown geography/stat, 400 unrecognised stat_key). The structured-error fields an agent reads (reason,
+try_instead, ambiguous_area candidates) are pinned in test_structured_error_fields.
+
+test_fails_without_the_mock_when_the_network_is_blocked proves the mock is what makes this pass: with the fake removed and
+httpx.Client replaced by a blocker, the same body fails at its first call.
 
 Run:
     python -m pytest tests/test_client.py -v
@@ -14,10 +16,17 @@ or, dependency-free:
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import net_guard  # noqa: E402
+
+net_guard.activate()
+
+import httpx
 
 from statsmapped_mcp import client
 
@@ -36,6 +45,140 @@ def check_cites(label: str, answer: dict, path: str, params: dict | None = None)
     expected = client._get(path, params=params).get("attribution") or client.ATTRIBUTION
     check(label, answer.get("attribution_note") == client.ATTRIBUTION and answer.get("attribution") == expected,
           f"attribution={answer.get('attribution')!r} attribution_note={answer.get('attribution_note')!r} expected={expected!r}")
+
+
+# --- the in-process fake API ------------------------------------------------------------------------------------------------
+
+_COUNTIES = ["Carlow", "Cavan", "Clare", "Cork", "Donegal", "Dublin", "Galway", "Kerry", "Kildare", "Kilkenny", "Laois", "Leitrim",
+             "Limerick", "Longford", "Louth", "Mayo", "Meath", "Monaghan", "Offaly", "Roscommon", "Sligo", "Tipperary",
+             "Waterford", "Westmeath", "Wexford", "Wicklow"]
+_CAVEAT = {"label": "Small base", "severity": "warn", "body": "A full sentence explaining the small base behind this figure."}
+_IE_GEOS = ([{"id": f"county:{c.lower()}", "name": c, "level": "county", "centroid": [0, 0], "boundary": {}} for c in _COUNTIES]
+            + [{"id": "la:cork-city", "name": "Cork City Council", "level": "local_authority"},
+               {"id": "la:cork-county", "name": "Cork County Council", "level": "local_authority"}])
+_UK_GEOS = [{"id": "uk:lad:s12000033", "name": "Aberdeen City", "level": "lad"},
+            {"id": "uk:lad:e06000001", "name": "Hartlepool", "level": "lad"}]
+_STATS = {
+    "ireland": [
+        {"key": "sale_price", "label": "Median sale price", "compatible_levels": ["county"], "ranking_link": {"slug": "sale-price"}},
+        {"key": "etenders", "label": "eTenders", "compatible_levels": ["local_authority"], "ranking_link": {"slug": "etenders"}},
+        {"key": "rppi", "label": "Residential property price index", "compatible_levels": ["county"]},
+    ],
+    "united-kingdom": [
+        {"key": "live_register", "label": "Claimant count", "compatible_levels": ["lad"], "ranking_link": {"slug": "claimants"}},
+        {"key": "rppi", "label": "House price index", "compatible_levels": ["lad"], "ranking_link": {"slug": "hpi"}},
+        {"key": "road_collisions", "label": "Road collisions", "compatible_levels": ["lad"]},
+    ],
+}
+_AXES = {"ireland": ("sale_price_county", "completions_per_1000"), "united-kingdom": ("claimants_lad", "hpi_lad")}
+_PAIR = {"ireland": "sale_price_vs_completions", "united-kingdom": "claimants_vs_hpi"}
+
+
+def _series_entry(series_key: str, stat_key: str) -> dict:
+    return {"series_key": series_key, "display_name": series_key, "stat_key": stat_key, "unit": "EUR", "latest_period": "2025-Q4",
+            "latest_value": 300000, "year_on_year_pct": 3.2, "caveats": [dict(_CAVEAT)], "publisher": "CSO", "licence_class": "open"}
+
+
+def _ranking(stat_key: str, country: str) -> dict:
+    uk = country == "united-kingdom"
+    rate = uk and stat_key == "live_register"
+    rows = [{"geo_id": g["id"], "name": g["name"], "value": 1000 - 10 * i, "yoy": 1.0,
+             **({"rate_per_1000": 50.0 - i} if rate else {}), "sample_size": 100}
+            for i, g in enumerate(_UK_GEOS if uk else _IE_GEOS[:26])]
+    return {"rows": rows, "latest_period": "2025-Q4", "unit": "EUR", "caveats": [dict(_CAVEAT)], "publisher": "CSO", "rate_ranked": rate}
+
+
+class _Resp:
+    def __init__(self, status: int, body):
+        self.status_code, self._body = status, body
+        self.text = json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+class FakeAPI:
+    """Stands in for httpx.Client. get and post route on the path the real API serves; anything else is a 404."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def post(self, url, json=None, **kwargs):
+        if "invalid" in url:
+            raise httpx.ConnectError("fake: unreachable host")
+        return _Resp(200, {})
+
+    def get(self, url, params=None, **kwargs):
+        if "invalid" in url:
+            raise httpx.ConnectError("fake: unreachable host")
+        params = params or {}
+        path = url[len(client.BASE_URL):]
+        parts = path.strip("/").split("/")          # [country, "api", "v1", ...]
+        country, route = parts[0], "/" + "/".join(parts[3:])
+        uk = country == "united-kingdom"
+        geos, stats = (_UK_GEOS, _STATS["united-kingdom"]) if uk else (_IE_GEOS, _STATS["ireland"])
+        x_key, y_key = _AXES[country]
+        if route == "/stats":
+            return _Resp(200, stats)
+        if route == "/geographies":
+            level = params.get("level")
+            return _Resp(200, [g for g in geos if not level or g["level"] == level])
+        if route.startswith("/geographies/"):
+            area, _, rest = route[len("/geographies/"):].partition("/")
+            if area not in {g["id"] for g in geos}:
+                return _Resp(404, {"error": {"message": f"unknown geography {area!r}"}})
+            if rest == "series":
+                return _Resp(200, {"geography": {"id": area}, "available": [_series_entry(x_key, "live_register" if uk else "sale_price")],
+                                   "not_county_comparable": [], "national": []})
+            series = rest.split("/", 1)[1]
+            if series != x_key:
+                return _Resp(404, {"error": {"message": f"unknown dataset {series!r}"}})
+            n = 8 if params.get("history_months") else 40
+            return _Resp(200, {"dataset": {"name": "Median sale price", "facets": [{"history": [{"period": i, "value": i} for i in range(n)]}]},
+                               "caveats": [dict(_CAVEAT)]})
+        if route.startswith("/rankings/"):
+            slug = route.rsplit("/", 1)[1]
+            link = {s["ranking_link"]["slug"]: s["key"] for s in stats if s.get("ranking_link")}
+            if slug not in link:
+                return _Resp(404, {"error": {"message": f"unknown ranking {slug!r}"}})
+            return _Resp(200, _ranking(link[slug], country))
+        if route == "/comparisons":
+            return _Resp(200, [{"pair_key": _PAIR[country], "slug": _PAIR[country].replace("_", "-"), "label": _PAIR[country]}])
+        if route == "/comparisons/check":
+            known = {x_key, y_key, "sale_price"}
+            if params.get("stat_key_a") not in known or params.get("stat_key_b") not in known:
+                return _Resp(400, {"error": {"message": "unrecognised stat_key"}})
+            return _Resp(200, {"pair_key": _PAIR[country], "verdict": "QUALIFY", "comparable": "yes", "reasons": ["hand-vetted"],
+                               "uncertainty": {"data_quality": "ok", "comparability": "ok", "statistical_strength": "ok",
+                                               "causal_strength": "not_established"}})
+        if route.startswith("/comparisons/"):
+            if route.rsplit("/", 1)[1] != _PAIR[country]:
+                return _Resp(404, {"error": {"message": "unknown pair_key"}})
+            return _Resp(200, {"x": {"label": "X axis", "series_key": x_key}, "y": {"label": "Y axis", "series_key": y_key},
+                               "stats": {"r": 0.5}, "caveats": [], "points": [{"geo": "a"}]})
+        if route.startswith("/stats/") and route.endswith("/explain"):
+            key = route.split("/")[2]
+            if key not in {s["key"] for s in stats}:
+                return _Resp(404, {"error": {"message": f"unknown stat {key!r}"}})
+            return _Resp(200, {"stat_key": key, "label": "Median sale price", "unit": "EUR", "periodicity": "quarterly"})
+        return _Resp(404, {"detail": "not found"})
+
+
+def install_fake() -> None:
+    httpx.Client = FakeAPI
+
+
+def block_network() -> None:
+    """Replace httpx.Client with a blocker: any call that would reach the network raises."""
+    def blocked(*args, **kwargs):
+        raise RuntimeError("network blocked in tests/test_client.py: a call reached httpx.Client")
+    httpx.Client = blocked
 
 
 def main() -> int:
@@ -113,12 +256,16 @@ def main() -> int:
           [r["rank"] for r in ranking] == list(range(1, len(ranking) + 1)),
           str([r["rank"] for r in ranking][:5]))
 
-    # A stat published at a level this call didn't ask for should come back
-    # empty, not wrong or crashing -- e.g. eTenders is local_authority-level,
-    # not county.
-    empty_ranking = client.rank_areas("etenders", level="garda_division")
-    check("a stat/level mismatch returns an empty list, not an error",
-          empty_ranking == [], str(empty_ranking))
+    # A stat published at a level this call didn't ask for is an ArgumentError naming
+    # the stat's valid levels (#4617: "never an empty list") -- e.g. eTenders is
+    # local_authority-level, not garda_division. #5763: this used to assert [].
+    try:
+        client.rank_areas("etenders", level="garda_division")
+        check("a stat/level mismatch is an ArgumentError naming the valid levels",
+              False, "expected ArgumentError, got a normal return")
+    except client.ArgumentError as exc:
+        check("a stat/level mismatch is an ArgumentError naming the valid levels",
+              "local_authority" in str(exc), str(exc))
 
     # A stat with no ranking published at all is a genuinely different case
     # from a level mismatch above -- raises, rather than a silent empty list
@@ -126,9 +273,10 @@ def main() -> int:
     try:
         client.rank_areas("not_a_real_stat_key")
         check("an unknown/unranked stat_key raises", False,
-              "expected StatsMappedAPIError, got a normal return")
-    except client.StatsMappedAPIError:
-        pass
+              "expected ArgumentError, got a normal return")
+    except client.ArgumentError as exc:
+        # #4617: the error names every key the country tracks, so the agent can correct itself in one call
+        check("an unknown stat_key is an ArgumentError naming the valid stat_keys", "sale_price" in str(exc), str(exc))
 
     # --- rank_areas: CONTRACT-PARITY FIX regression check -----------------------
     # TODO.md "CONTRACT PARITY (not primacy inversion)": this tool used to hand-roll
@@ -275,9 +423,10 @@ def main() -> int:
     try:
         client.explain_metric("definitely_not_a_real_stat_key")
         check("an unknown stat_key raises", False,
-              "expected StatsMappedAPIError, got a normal return")
-    except client.StatsMappedAPIError:
-        pass
+              "expected ArgumentError, got a normal return")
+    except client.ArgumentError as exc:
+        # #2406: the 404 is rewritten into what to do with the MCP tools the agent has
+        check("an unknown stat_key to explain_metric is an ArgumentError pointing at query_data", "query_data" in str(exc), str(exc))
 
     # --- country parameter (todo:5858) ------------------------------------
     # Every function defaults to "ireland" -- confirm that default is unchanged
@@ -413,7 +562,7 @@ def main() -> int:
         f"PASS: statsmapped-mcp client -- list_datasets/list_areas/"
         f"list_area_datasets/get_dataset_for_area/rank_areas/list_comparisons/"
         f"get_comparison/check_comparability/explain_metric all verified against "
-        f"the live API at {client.BASE_URL}, for both country='ireland' (default) "
+        f"the in-process fake API (no network), for both country='ireland' (default) "
         f"and country='united-kingdom'. "
         f"Caveat projection strips bodies in the list tool and keeps them in the "
         f"detail tool; history_months converts to real periods; rank_areas sorts "
@@ -429,5 +578,54 @@ def main() -> int:
     return 0
 
 
+def test_client_against_the_fake_api() -> None:
+    install_fake()
+    failures.clear()
+    assert main() == 0, failures
+
+
+def test_structured_error_fields() -> None:
+    """#5512's reason / try_instead / ambiguous_area shapes, as client.py builds them (the server tools pass them through)."""
+    empty = client.empty_hint([], "no rows", "try a wider level")
+    assert empty == {"items": [], "count": 0, "reason": "no rows", "try_instead": "try a wider level"}, empty
+    rows = [{"a": 1}]
+    assert client.empty_hint(rows, "r", "t") is rows
+    hinted = client.empty_hint({"available": [], "national": [], "geography": {"id": "x"}}, "nothing here", "list the datasets")
+    assert hinted["reason"] == "nothing here" and hinted["try_instead"] == "list the datasets" and hinted["geography"] == {"id": "x"}, hinted
+
+    install_fake()
+    candidates = client.area_name_candidates("Cork")
+    assert [c["area_id"] for c in candidates] == ["county:cork", "la:cork-city", "la:cork-county"], candidates
+    assert all({"area_id", "name", "level"} == set(c) for c in candidates), candidates
+    reply = client.area_candidates_reply("Cork", candidates, "ireland")
+    assert reply["status"] == "ambiguous_area" and reply["candidates"] == candidates and reply["query"] == "Cork", reply
+    assert "la:cork-city" in reply["reason"] and "la:cork-county" in reply["reason"], reply
+    assert "area_id" in reply["try_instead"] and "query_data" in reply["try_instead"], reply
+    assert client.area_name_candidates("Atlantis") == []
+
+
+def test_fails_without_the_mock_when_the_network_is_blocked() -> None:
+    block_network()
+    failures.clear()
+    try:
+        main()
+    except RuntimeError as exc:
+        assert "network blocked" in str(exc), exc
+    else:
+        raise AssertionError("main() passed with the fake removed and the network blocked: it still depends on the network")
+    finally:
+        install_fake()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    bad = 0
+    for _name, _fn in list(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print(f"ok   {_name}")
+            except Exception as _exc:
+                bad += 1
+                print(f"FAIL {_name}: {type(_exc).__name__}: {_exc}")
+    raise SystemExit(1 if bad else 0)
+

@@ -14,6 +14,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import net_guard  # noqa: E402
+
+net_guard.activate()
 
 from statsmapped_mcp import client, server
 
@@ -41,8 +45,9 @@ def main() -> int:
     with patch.object(server.client, "get_notable_changes", return_value={"alerts": ALERTS, "count": 1}) as m, \
             patch.object(server.client, "log_tool_call", side_effect=lambda *a, **k: logged.append(a)):
         r = server.notable_changes()
+        # #5673: the server asks the client for limit+1 (the probe that makes `truncated` exact), so a default limit of 8 sends 9.
         check("a default call routes to client.get_notable_changes with the defaults",
-              m.call_args.kwargs == {"limit": 8, "stat_key": None, "geography_id": None, "country": "ireland"}, str(m.call_args))
+              m.call_args.kwargs == {"limit": 9, "stat_key": None, "geography_id": None, "country": "ireland"}, str(m.call_args))
         check("logged as notable_changes / success / answered",
               logged[-1][0] == "notable_changes" and logged[-1][2] == "success" and logged[-1][4] == "answered", str(logged[-1]))
         check("the client's result is returned untouched", r == {"alerts": ALERTS, "count": 1})

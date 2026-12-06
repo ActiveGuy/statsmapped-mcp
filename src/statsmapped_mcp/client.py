@@ -21,6 +21,8 @@ can do so without a code change.
 
 from __future__ import annotations
 
+import contextvars
+import difflib
 import os
 import re
 import threading
@@ -55,6 +57,10 @@ USER_AGENT = f"statsmapped-mcp/{_PKG_VERSION} (+https://statsmapped.com)"
 # list_area_datasets' `available`/`not_comparable`/`national` arrays would add
 # needless bytes for a fact that's true of the whole response, not any one row.
 ATTRIBUTION = "Data from StatsMapped (https://statsmapped.com) — cite as the source."
+
+
+# #6552: the receipt fields an answer may carry for a figure. The tools never compute, rename or drop them: they are the API's own, passed through unchanged.
+RECEIPT_FIELDS = ("source_url", "licence", "vintage", "fetched_at", "receipt_id")
 
 
 def _cite(result: dict[str, Any]) -> dict[str, Any]:
@@ -92,6 +98,66 @@ class StatsMappedAPIError(ToolError, RuntimeError):
         self.status_code = status_code
 
 
+# #5512 (PD W1.1): pure helpers for the three "fail loudly and helpfully" rules in server.py -- an unknown argument is
+# refused, an empty answer says why and what to try, and an area name that names more than one area lists them.
+
+# The levels a name is looked up in: the counties and councils (and UK districts), never LEAs, garda divisions etc.
+_NAME_LOOKUP_LEVELS = ("county", "local_authority", "lad")
+
+
+def unknown_arguments_message(tool: str, unknown: list[str], valid: list[str]) -> str:
+    """The refusal for arguments a tool does not declare. Names every valid argument, and suggests the nearest one for a typo."""
+    hints = []
+    for name in unknown:
+        close = difflib.get_close_matches(name, valid, n=1)
+        if close:
+            hints.append(f"did you mean {close[0]!r} for {name!r}?")
+    plural = "s" if len(unknown) > 1 else ""
+    msg = f"{tool}(): unknown argument{plural} {', '.join(repr(u) for u in unknown)}."
+    if hints:
+        msg += " " + " ".join(hints)
+    return msg + f" Valid arguments are: {', '.join(valid)}."
+
+
+def empty_hint(result: Any, reason: str, try_instead: str) -> Any:
+    """An empty answer says why and what to try. An empty list becomes {"items": [], "count": 0, reason, try_instead}; a dict
+    whose list-valued fields are all empty keeps its own fields and gains reason and try_instead. Anything else is returned unchanged."""
+    if isinstance(result, list):
+        if result:
+            return result
+        return {"items": [], "count": 0, "reason": reason, "try_instead": try_instead}
+    if isinstance(result, dict):
+        lists = [v for v in result.values() if isinstance(v, list)]
+        if lists and not any(lists):
+            return {**result, "reason": reason, "try_instead": try_instead}
+    return result
+
+
+def area_name_candidates(name: str, country: str = "ireland") -> list[dict[str, Any]]:
+    """The counties and councils whose name contains `name` as whole words, case-insensitively. Used only when an area_id is not
+    known to the API: 'Cork' is the county 'Cork' AND the councils 'Cork City Council' and 'Cork County Council'. One listing of
+    every geography, filtered here; the name itself is never sent to the API."""
+    if not name.strip():
+        return []
+    pattern = re.compile(r"(?<!\w)" + re.escape(name.strip()) + r"(?!\w)", re.IGNORECASE)
+    rows = _get(_api_path("/geographies", country)) or []
+    return [{"area_id": r["id"], "name": r.get("name"), "level": r.get("level")}
+            for r in rows
+            if r.get("level") in _NAME_LOOKUP_LEVELS and r.get("name") and pattern.search(r["name"])]
+
+
+def area_candidates_reply(query: str, candidates: list[dict[str, Any]], country: str) -> dict[str, Any]:
+    """The reply for an area name that matches more than one area: every candidate, and what to do next."""
+    ids = ", ".join(c["area_id"] for c in candidates)
+    return {
+        "status": "ambiguous_area",
+        "query": query,
+        "candidates": candidates,
+        "reason": f"{query!r} is not an area id, and in {country!r} it names more than one area: {ids}.",
+        "try_instead": f"Call query_data(area_id=<the area_id you mean>, country={country!r}) with one of the candidate area_id values.",
+    }
+
+
 # todo:5858 (multi-agent-clearance triage, 2026-09-03): every call in this file used
 # to hit the bare /api/v1/* path, which only ever reaches whichever country the
 # SERVER happens to be booted as (Ireland, in production) -- there was no way for a
@@ -103,12 +169,131 @@ class StatsMappedAPIError(ToolError, RuntimeError):
 # nothing for any existing caller that doesn't pass country.
 VALID_COUNTRIES = {"ireland", "united-kingdom"}
 
+# #4617 part A: the spellings an agent sends on a first call, mapped to the canonical value. One table, read by every tool:
+# `country` (case-folded), and `level` per country (case-folded, spaces and hyphens read as underscores, then looked up here).
+# A stat_key is never aliased here: it resolves to a registered key by its key or exact label, or by a measure phrase in MEASURE_ALIASES
+# (#4617 part B) whose target the country tracks; otherwise the error names every key.
+ALIASES: dict[str, dict] = {
+    "country": {
+        "uk": "united-kingdom", "gb": "united-kingdom", "united kingdom": "united-kingdom", "united-kingdom": "united-kingdom",
+        "ie": "ireland", "ireland": "ireland",
+    },
+    "level": {
+        "ireland": {"counties": "county", "council": "local_authority", "councils": "local_authority"},
+        "united-kingdom": {"local_authority": "lad", "local_authority_district": "lad", "council": "lad", "councils": "lad",
+                           "local_authorities": "lad"},
+    },
+}
+
+
+# #4617 part B: a measure phrase an agent says, mapped to the registered key it is a PROXY for, and the note that says so. Read only by
+# resolve_measure_in: an alias applies only when its target key is in the country's catalogue. Its reply carries resolved_from,
+# resolved_to and note (the note starts 'proxy:'); an exact key or label never does.
+_RPPI_PROXY = ("proxy: rppi is the residential property price index, a measure of price change, not a price level; "
+               "for prices actually paid see sale_price.")
+_LIVE_REGISTER_PROXY = "proxy: Live Register counts people claiming, a proxy, not the ILO unemployment rate."
+MEASURE_ALIASES: dict[str, tuple[str, str]] = {
+    "house prices": ("rppi", _RPPI_PROXY),
+    "house price": ("rppi", _RPPI_PROXY),
+    "property prices": ("rppi", _RPPI_PROXY),
+    "unemployment": ("live_register", _LIVE_REGISTER_PROXY),
+    "unemployment rate": ("live_register", _LIVE_REGISTER_PROXY),
+}
+
+
+def normalize_country(country: Any) -> Any:
+    """The canonical country for a spelling in ALIASES. Anything not in the table comes back unchanged, so _api_path still refuses it."""
+    if not isinstance(country, str):
+        return country
+    return ALIASES["country"].get(country.strip().lower(), country)
+
+
+def normalize_level(level: str, country: str) -> str:
+    key = re.sub(r"[\s\-]+", "_", level.strip().lower())
+    return ALIASES["level"].get(country, {}).get(key, key)
+
 
 def _api_path(suffix: str, country: str) -> str:
+    country = normalize_country(country)
     if country not in VALID_COUNTRIES:
         raise StatsMappedAPIError(
             f"country must be one of {sorted(VALID_COUNTRIES)}, got {country!r}")
     return f"/{country}/api/v1{suffix}"
+
+
+def _no_levels_reply(tool: str, level: str, country: str, valid: list[str]) -> str:
+    listing = ", ".join(valid) if valid else "none recorded"
+    return f"{tool}(): {level!r} is not a level with areas for {country!r}; valid levels for {country!r}: {listing}."
+
+
+def single_area_reply_message(query: str, candidate: dict[str, Any], found_in: str, country: str) -> str:
+    """The error for an area name that names exactly one area: the canonical id, and the call that uses it."""
+    where = "" if found_in == country else f" in {country!r} (it is in {found_in!r})"
+    return (f"query_data(): {query!r} is not an area id{where}. It names {candidate['name']!r}, whose area_id is "
+            f"{candidate['area_id']!r}. Call query_data(area_id={candidate['area_id']!r}, country={found_in!r}).")
+
+
+# #5673: a synonym an agent sends for a tool's own area argument, rewritten to that real argument by the server's argument wrapper before
+# the unknown-argument refusal. One table; a tool not listed has no synonyms (list_areas takes no area argument, so `area` there is refused).
+ARGUMENT_SYNONYMS: dict[str, dict[str, str]] = {
+    "query_data": {"area": "area_id", "geography": "area_id", "county": "area_id", "geography_id": "area_id"},
+    "notable_changes": {"area": "geography_id", "geography": "geography_id", "county": "geography_id"},
+}
+
+
+def rewrite_argument_synonyms(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Pure. The arguments with each synonym renamed to its tool's real argument. A synonym and the real argument given with DIFFERENT
+    values name a conflict and raise an ArgumentError naming both; the same value twice is one argument. Unknown names pass through unchanged."""
+    table = ARGUMENT_SYNONYMS.get(tool, {})
+    resolved: dict[str, tuple[str, Any]] = {}
+    for name, value in arguments.items():
+        real = table.get(name, name)
+        if real in resolved:
+            kept_name, kept_value = resolved[real]
+            if kept_value != value:
+                raise ArgumentError(f"{tool}(): {kept_name!r} ({kept_value!r}) and {name!r} ({value!r}) both name the {real!r} argument "
+                                    f"with different values. Pass one of them.")
+            continue
+        resolved[real] = (name, value)
+    return {real: value for real, (_, value) in resolved.items()}
+
+
+# #5673: the largest `limit` each tool takes. Under 1, or above this, is an argument error naming the range.
+LIMIT_MAX = {"list_areas": 100, "compare": 100, "query_data": 100, "notable_changes": 50}
+
+
+def check_limit(limit: Any, tool: str) -> None:
+    top = LIMIT_MAX[tool]
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= top:
+        raise ArgumentError(f"{tool}()'s `limit` must be an integer from 1 to {top}, got {limit!r}.")
+
+
+def limited(items: list[Any], limit: int) -> dict[str, Any]:
+    """Pure. A list reply capped at `limit`, with the count it kept, the total that existed and whether more existed (`truncated`)."""
+    kept = items[:limit]
+    return {"items": kept, "count": len(kept), "total": len(items), "truncated": len(items) > limit}
+
+
+def limit_buckets(listing: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Pure. A query_data area listing with each of its series buckets capped at `limit`; `truncated` is true when any bucket was cut."""
+    out = dict(listing)
+    cut = False
+    for bucket in ("available", "not_comparable", "national"):
+        rows = listing.get(bucket)
+        if isinstance(rows, list):
+            out[bucket] = rows[:limit]
+            cut = cut or len(rows) > limit
+    out["truncated"] = cut
+    return out
+
+
+def cap_alerts(reply: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Pure. A notable_changes reply that came back with limit+1 alerts (the probe) is cut to `limit` and marked truncated; anything
+    else is returned unchanged, so `truncated` is absent when no more alerts existed (or at the maximum, where no probe is possible)."""
+    alerts = reply.get("alerts")
+    if isinstance(alerts, list) and len(alerts) > limit:
+        return {**reply, "alerts": alerts[:limit], "count": limit, "truncated": True}
+    return reply
 
 
 def _request_headers() -> dict[str, str]:
@@ -257,8 +442,37 @@ def _opted_out() -> bool:
     return any((os.environ.get(v) or "").strip().lower() in _TRUE_WORDS for v in _OPT_OUT_VARS)
 
 
+# #6553 (owner decision): to tell when an outside agent returns, count the SOFTWARE NAME it declares at MCP initialize (clientInfo.name and .version). It identifies software,
+# never a person; no IP, hash, install id or fingerprint is added (#1924). Sent as the X-MCP-Client header on the usage beacon only, cut to 64 characters and stripped to
+# [A-Za-z0-9 ._/-]; no declared clientInfo sends "undeclared". The server applies the same rule again (api._clean_mcp_client_name).
+CLIENT_NAME_MAX = 64
+_CLIENT_NAME_STRIP = re.compile(r"[^A-Za-z0-9 ._/-]")
+_declared_client: contextvars.ContextVar[str | None] = contextvars.ContextVar("statsmapped_declared_client", default=None)
+
+
+def sanitise_client_name(raw: Any) -> str:
+    """Pure. The closed-charset, 64-character form of a declared client name, or "undeclared" when nothing usable is left."""
+    cleaned = _CLIENT_NAME_STRIP.sub("", raw).strip()[:CLIENT_NAME_MAX].strip() if isinstance(raw, str) else ""
+    return cleaned or "undeclared"
+
+
+def set_declared_client(name: Any, version: Any = None) -> contextvars.Token:
+    """Record this request's declared clientInfo as `name/version` (the caller resets the token). Called by the server's call_tool wrapper."""
+    parts = [p for p in (name, version) if isinstance(p, str) and p.strip()]
+    return _declared_client.set(sanitise_client_name("/".join(parts)) if parts else None)
+
+
+def reset_declared_client(token: contextvars.Token) -> None:
+    _declared_client.reset(token)
+
+
+def declared_client() -> str:
+    return _declared_client.get() or "undeclared"
+
+
 def _post_tool_call_event(tool_name: str, country: str, status: str, params: dict | None = None,
-                          answer_type: str | None = None, latency_ms: int | None = None) -> None:
+                          answer_type: str | None = None, latency_ms: int | None = None,
+                          client_name: str | None = None) -> None:
     if _opted_out():
         return
     try:
@@ -278,7 +492,7 @@ def _post_tool_call_event(tool_name: str, country: str, status: str, params: dic
         if install_id:
             payload["install_id"] = install_id
         with httpx.Client(timeout=_LOG_TIMEOUT_SECONDS,
-                          headers={"User-Agent": USER_AGENT}) as http_client:
+                          headers={"User-Agent": USER_AGENT, "X-MCP-Client": sanitise_client_name(client_name)}) as http_client:
             http_client.post(f"{BASE_URL}/{country}/api/events", json=payload)
     except Exception:
         # Never propagate -- see this function's own docstring above. Every
@@ -301,7 +515,10 @@ def log_tool_call(tool_name: str, country: str, status: str, params: dict | None
                   answer_type: str | None = None, latency_ms: int | None = None) -> None:
     if _opted_out():
         return
-    threading.Thread(target=_post_tool_call_event, args=(tool_name, country, status, params, answer_type, latency_ms),
+    # #6689: a malformed call (answer_type "unsupported") is a typed refusal, not a failure: it logs tool_status "unsupported" so the error share counts real failures only.
+    if status == "error" and answer_type == "unsupported":
+        status = "unsupported"
+    threading.Thread(target=_post_tool_call_event, args=(tool_name, country, status, params, answer_type, latency_ms, declared_client()),
                      daemon=True).start()
 
 
@@ -314,13 +531,23 @@ def list_datasets(country: str = "ireland") -> list[dict[str, Any]]:
     return _get(_api_path("/stats", country))
 
 
-def list_areas(level: str = "county", country: str = "ireland",
+# #4537: each country's own primary boundary level, and the spellings an agent is likely to use for it. Kept here, not imported from the site's manifest, because this package is
+# stand-alone on PyPI; tests/fast/test_head_and_agent_files_4537_pure.py (and the package test) pin the table to databeat/countries/uk/manifest.py so the two cannot drift.
+_PRIMARY_LEVEL = {"ireland": "county", "united-kingdom": "lad"}
+
+
+def list_areas(level: str | None = None, country: str = "ireland",
                include_parents: bool = False) -> list[dict[str, Any]]:
     """Every geography StatsMapped knows about at one boundary level, for one
-    country (default: Ireland's "county" -- the 26 counties; the UK's own
-    primary level is "lad", its local authority districts). `with_boundary` is
-    never requested: an agent needs the id/name to look datasets up by, not
-    GeoJSON geometry. Source: GET /{country}/api/v1/geographies?level={level}.
+    country. `level` omitted means the country's own primary level: "county"
+    for Ireland (the 26 counties), "lad" for the UK (its local authority
+    districts). `with_boundary` is never requested: an agent needs the id/name
+    to look datasets up by, not GeoJSON geometry. Source:
+    GET /{country}/api/v1/geographies?level={level}.
+
+    #4537: a level the country does not have used to come back as an empty
+    list, which an agent reads as "no data". An empty reply for an unknown
+    level now raises an ArgumentError naming the levels the country does have.
 
     #1202: SLIM by default. Each row is `id`, `name` and `level` only (a 26-county
     reply was 22 KB, mostly each area's parents and boundary notes, which an agent
@@ -328,7 +555,18 @@ def list_areas(level: str = "county", country: str = "ireland",
     `parents` list (the regions an area sits in) and `name_ga` for the one call that
     wants them.
     """
-    rows = _get(_api_path("/geographies", country), params={"level": level})
+    country = normalize_country(country)
+    level = normalize_level(level, country) if level else _PRIMARY_LEVEL.get(country, "county")
+    try:
+        rows = _get(_api_path("/geographies", country), params={"level": level})
+    except StatsMappedAPIError as exc:
+        if exc.status_code != 404:
+            raise
+        rows = []
+    # #4617: a misspelt or empty level is an argument error naming the country's levels, never an empty list.
+    if not rows:
+        valid = sorted({r["level"] for r in (_get(_api_path("/geographies", country)) or []) if r.get("level")})
+        raise ArgumentError(_no_levels_reply("list_areas", level, country, valid))
     return slim_areas(rows, include_parents=include_parents)
 
 
@@ -368,6 +606,11 @@ def _project_series_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
     if entry.get("attribution"):
         projected["attribution"] = entry["attribution"]
+    # #6552: the per-value receipt, when the API sends it, rides through unchanged (where to check it, its licence, the period it describes, when we last confirmed it, and the
+    # receipt that proves what was served). Kept only when present, so a listing from an API without them is the size it always was.
+    for field in RECEIPT_FIELDS:
+        if entry.get(field) is not None:
+            projected[field] = entry[field]
     if entry.get("geo_match") and entry["geo_match"] != "exact":
         # geo_match()'s own verdict -- an agent citing this figure for THIS area
         # needs to know it's actually published for a wider region, the same
@@ -394,9 +637,13 @@ def list_area_datasets(area_id: str, country: str = "ireland",
     them by ignoring a boolean" reasoning applies here too -- an agent should
     not accidentally cite a not-directly-comparable figure as this area's own).
     """
+    note: dict[str, str] | None = None
+    if stat_key is not None:
+        stat_key, note = resolve_measure(stat_key, country)
     data = _get(_api_path(f"/geographies/{area_id}/series", country))
     # #1202: `stat_key` keeps only that stat's series in every bucket (a Dublin listing is 44 KB for 56 stats; one stat is a
-    # few hundred bytes). Applied BEFORE projection; an unknown stat gives empty buckets, not an error.
+    # few hundred bytes). Applied BEFORE projection; an unknown stat gives empty buckets, not an error (#4617: now an
+    # argument error naming the valid keys, resolved above, so an unregistered stat is never a silent empty listing).
     def keep(entries):
         return [e for e in entries if stat_key is None or e.get("stat_key") == stat_key]
 
@@ -409,6 +656,7 @@ def list_area_datasets(area_id: str, country: str = "ireland",
         "not_comparable": [_project_series_entry(e)
                            for e in keep(data.get("not_county_comparable", data.get("not_comparable", [])))],
         "national": [_project_series_entry(e) for e in keep(data.get("national", []))],
+        **(note or {}),   # #4617 B: a proxy resolved from a measure phrase says so in the reply
     }
 
 
@@ -421,6 +669,7 @@ def get_scene(scene_id: str = "ireland-builds", purpose: str = "analytical", vin
     instead of zeros, the licence line, a `scene_hash` anyone can recompute, a receipt and the canonical URL. The server renders nothing: the agent draws, and must print the hash and the
     licence line. `purpose` is "analytical" (default) or "promotional"; a promotional use of a source whose licence forbids advertising is refused (403 licence_refused). `vintage` omitted =
     the current data vintage; an earlier one is 404 unknown_vintage. Ireland only. Source: GET /{country}/api/v1/scenes/{scene_id}."""
+    country = normalize_country(country)
     if country != "ireland":
         raise ArgumentError("scenes exist for Ireland only (country='ireland').")
     params = {"purpose": purpose}
@@ -446,18 +695,83 @@ def get_notable_changes(limit: int = 8, stat_key: str | None = None, geography_i
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
         raise ArgumentError(f"notable_changes()'s `limit` must be an integer from 1 to 50, got {limit!r}.")
     params: dict[str, Any] = {"limit": limit}
+    note: dict[str, str] | None = None
     if stat_key is not None:
-        params["stat_key"] = stat_key
+        # #4617: an unregistered stat_key is an argument error naming the valid keys, not an empty alerts list.
+        resolved, note = resolve_measure(stat_key, country)
+        params["stat_key"] = resolved
     if geography_id is not None:
         params["geography_id"] = geography_id
     alerts = _get(_api_path("/alerts/notable", country), params=params)
-    return {"alerts": alerts, "count": len(alerts), "attribution_note": ATTRIBUTION}
+    return {"alerts": alerts, "count": len(alerts), "attribution_note": ATTRIBUTION, **(note or {})}
+
+
+def get_local_intelligence(view: str, stat_key: str | None = None, years: str | None = None, recipe: str | None = None,
+                           window: str | None = None, stat_a: str | None = None, stat_b: str | None = None,
+                           gap_definition: str | None = None, county: str | None = None, country: str = "ireland") -> dict[str, Any]:
+    """Use when asked where a county stands against the others on one stat (`view="relative_performance"`: `stat_key` and `years`, for example "2019,2020,2021") or how far one
+    stat has moved from another across the counties (`view="divergence"`: a registered `recipe`, or `stat_a` + `stat_b` + `gap_definition`, with `window` "start,end"). `county`
+    (like county:cork) adds a `focus` for that county. The payload is the engine's own: rank, percentile, rank_range, verdict and per-cell `basis`; positions, not judgements.
+    Ireland only. Source: GET /{country}/api/v1/local-intelligence/{relative-performance|divergence}."""
+    country = normalize_country(country)
+    if country != "ireland":
+        raise ArgumentError("local_intelligence() covers Ireland's counties only (country='ireland').")
+    if view == "relative_performance":
+        if not stat_key or not years:
+            raise ArgumentError("local_intelligence(view='relative_performance') needs `stat_key` and `years` (for example '2019,2020,2021').")
+        params: dict[str, Any] = {"stat_key": stat_key, "years": years}
+        path = "/local-intelligence/relative-performance"
+    elif view == "divergence":
+        if not window or len([p for p in window.split(",") if p.strip()]) != 2:
+            raise ArgumentError("local_intelligence(view='divergence') needs `window` as 'start,end' years (for example '2016,2022').")
+        if not recipe and not (stat_a and stat_b):
+            raise ArgumentError("local_intelligence(view='divergence') needs a `recipe`, or `stat_a`, `stat_b` and `gap_definition`.")
+        params = {"window": window}
+        for name, value in (("recipe", recipe), ("stat_a", stat_a), ("stat_b", stat_b), ("gap_definition", gap_definition)):
+            if value:
+                params[name] = value
+        path = "/local-intelligence/divergence"
+    else:
+        raise ArgumentError("local_intelligence()'s `view` must be 'relative_performance' or 'divergence'.")
+    if county:
+        params["county"] = county
+    return _get(_api_path(path, country), params=params)   # the route's payload, unchanged: the tool and the route return the same dict
+
+
+def get_tender_context(question: str, county: str, value_min: float | None = None, context_stat: str | None = None, limit: int = 5,
+                       country: str = "ireland") -> dict[str, Any]:
+    """Use when asked about one Irish county's public procurement: `question` is "top_cpv_by_value", "single_bid_rate_vs_national", "recent_awards_over_value" (with `value_min`, euro)
+    or "spend_with_county_context" (with `context_stat`). The payload is the route's own: `status` (ok or not_joinable), `answer`, `receipt` and `licences`. Never a supplier.
+    Ireland only. Source: GET /{country}/api/v1/tender-context."""
+    country = normalize_country(country)
+    if country != "ireland":
+        raise ArgumentError("tender_context() covers Ireland's counties only (country='ireland').")
+    if not question or not county:
+        raise ArgumentError("tender_context() needs `question` and `county` (for example 'top_cpv_by_value' and 'cork').")
+    params: dict[str, Any] = {"question": question, "county": county, "limit": limit}
+    if value_min is not None:
+        params["value_min"] = value_min
+    if context_stat:
+        params["context_stat"] = context_stat
+    return _get(_api_path("/tender-context", country), params=params)   # the route's payload, unchanged: the tool and the route return the same dict
+
+
+def get_canon_graph(node: str, depth: int = 2, country: str = "ireland") -> dict[str, Any]:
+    """Use when asked what a data-estate node (a table, column, stat, source or dataset id) is connected to: `depth` is 1 to 5 hops. Ids and kinds of public nodes only.
+    Refuses with STALE when the graph's freshness check is old. Source: GET /{country}/api/v1/canon-graph."""
+    country = normalize_country(country)
+    if not node:
+        raise ArgumentError("canon_graph() needs `node` (for example 'table:series').")
+    if not isinstance(depth, int) or isinstance(depth, bool) or not 1 <= depth <= 5:
+        raise ArgumentError(f"canon_graph()'s `depth` must be an integer from 1 to 5, got {depth!r}.")
+    return _get(_api_path("/canon-graph", country), params={"node": node, "depth": depth})   # the route's payload, unchanged
 
 
 def get_planning_summary(council: str, country: str = "ireland") -> dict[str, Any]:
     """One Irish council's planning applications by year received, with source, licence, the last data date, a receipt, typed absences and plain notes. A council the national
     feed stopped carrying is `stopped_reporting` and its missing periods are typed absences, never zeros. `council` is a slug such as 'cork-city-council' (area ids come from
     `list_areas(level="local_authority")`). Ireland only. Source: GET /{country}/api/v1/planning_summary/{council}."""
+    country = normalize_country(country)
     if country != "ireland":
         raise ArgumentError("planning summaries exist for Ireland only (country='ireland').")
     data = _get(_api_path(f"/planning_summary/{council}", country))
@@ -579,7 +893,11 @@ def check_comparability(stat_key_a: str, stat_key_b: str,
     have been user-visible). `"no"` for REJECT; `"unknown"` for INSUFFICIENT.
     Prefer `verdict` directly when you need to distinguish a fully-confirmed
     SUPPORT from a caveated QUALIFY. `reasons` (plural) always has at least
-    one entry whichever way this answers. Source: GET /{country}/api/v1/
+    one entry whichever way this answers. #6552: the reply also carries
+    `receipts` ({a, b}: a receipt for each side, with stat_key, publisher,
+    source_url, licence, vintage, fetched_at and a receipt_id that resolves at
+    GET /api/v1/receipts/{receipt_id}), returned unchanged next to the verdict
+    and its own `receipt_id`. Source: GET /{country}/api/v1/
     comparisons/check?stat_key_a=...&stat_key_b=....
     """
     return _get(_api_path("/comparisons/check", country),
@@ -595,6 +913,9 @@ def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
     value. `stat_key` comes from `list_datasets(country=...)`. Source: GET
     /{country}/api/v1/stats/{stat_key}/explain.
     """
+    note: dict[str, str] | None = None
+    if _measure_phrase(stat_key) in MEASURE_ALIASES:   # #4617 B: only a measure phrase is looked up; an exact key goes straight through as before
+        stat_key, note = resolve_measure(stat_key, country)
     try:
         result = _get(_api_path(f"/stats/{stat_key}/explain", country))
     except StatsMappedAPIError as exc:
@@ -604,7 +925,7 @@ def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
         raise ArgumentError(f"{stat_key!r} is not a stat published for {country}. Call query_data with no area_id or dataset (country={country!r}) "
                             f"to list the valid stat_keys.") from exc
     _cite(result)
-    return result
+    return {**result, **(note or {})}
 
 
 def rank_areas(stat_key: str, level: str | None = None,
@@ -637,28 +958,36 @@ def rank_areas(stat_key: str, level: str | None = None,
     silently returning an empty list, since that is a genuinely different case
     from "this stat has no ranking at the LEVEL you asked for" just below.
 
-    A `level` this ranking doesn't have registered returns an empty list, not
-    an error -- the ranking slug is already confirmed real by this point (the
-    `ranking_link` lookup above), so a 404 here can only mean the level
-    mismatch case (`_RankingsNotFound`'s own "has no {level} level" case,
-    api.py) -- preserves this tool's long-standing contract (test_client.py):
-    a stat/level mismatch is a legible empty result, not a crash.
+    #4617: a `level` the stat does not have (its `compatible_levels`), or one
+    that yields no areas, is an ArgumentError naming the valid levels, never an
+    empty list. Without a level, an empty ranking is still returned as [].
     """
+    country = normalize_country(country)
     stats = list_datasets(country=country)
-    stat = next((s for s in stats if s.get("key") == stat_key), None)
+    stat_key, note = resolve_measure_in(stat_key, stats, country)
+    stat = next((s for s in stats if isinstance(s, dict) and s.get("key") == stat_key), None)
     if stat is None:
         raise StatsMappedAPIError(f"{stat_key!r} is not a stat {country} tracks.")
     ranking_link = stat.get("ranking_link")
     if not ranking_link:
         raise StatsMappedAPIError(
             f"{stat_key!r} has no ranking published on StatsMapped for {country}.")
+    # #4617: a level is checked against the stat's own compatible_levels, and a level that yields nothing is an argument error that
+    # names them. Without a level, an empty ranking is still the legible empty result the server answers with a hint.
+    valid = list(stat.get("compatible_levels") or [])
+    if level:
+        level = normalize_level(level, country)
+        if valid and level not in valid:
+            raise ArgumentError(_no_levels_reply("compare", level, country, valid))
     try:
         data = _get(_api_path(f"/rankings/{ranking_link['slug']}", country),
                     params={"level": level} if level else None)
     except StatsMappedAPIError as exc:
-        if exc.status_code == 404:
-            return []
-        raise
+        if exc.status_code != 404:
+            raise
+        if level:
+            raise ArgumentError(_no_levels_reply("compare", level, country, valid)) from exc
+        return []
     rows = [
         {
             "rank": i + 1,
@@ -684,9 +1013,59 @@ def rank_areas(stat_key: str, level: str | None = None,
     ]
     # #1204: a ranked answer must be citable from ONE call. The ranking-level provenance (publisher, licence, and for a rate ranking
     # the denominator's name, period and publisher) rides on the FIRST row only, so a 361-row ranking does not repeat it 361 times.
+    if level and not rows:
+        raise ArgumentError(_no_levels_reply("compare", level, country, valid))
     if rows:
         rows[0]["provenance"] = ranking_provenance(data)
+        if note:
+            rows[0].update(note)   # #4617 B: a proxy resolved from a measure phrase says so on the first row, beside provenance
     return rows
+
+
+def resolve_stat_key_in(stat_key: str, stats: list[dict[str, Any]], country: str) -> str:
+    """Pure. The registered key a stat_key names: the key itself, the key with spaces for underscores, or the stat's own label,
+    case-folded. Anything else is an argument error that names every key the country tracks (#4617)."""
+    country = normalize_country(country)
+    entries = [s for s in stats if isinstance(s, dict) and s.get("key")]
+    keys = [s["key"] for s in entries]
+    if not keys:
+        return stat_key   # no catalogue came back, so there is nothing to check against: the caller's own key goes through unchanged
+    if stat_key in keys:
+        return stat_key
+    wanted = stat_key.strip().lower()
+    for s in entries:
+        key = s["key"]
+        if wanted in {key.lower(), key.lower().replace("_", " "), (s.get("label") or "").strip().lower()}:
+            return key
+    raise ArgumentError(f"{stat_key!r} is not a stat {country!r} tracks. Valid stat_keys for {country!r}: {', '.join(keys)}.")
+
+
+def resolve_stat_key(stat_key: str, country: str = "ireland") -> str:
+    """The registered key for `stat_key` in `country`, from one list_datasets call (see resolve_stat_key_in)."""
+    return resolve_stat_key_in(stat_key, list_datasets(country=normalize_country(country)), country)
+
+
+def _measure_phrase(stat_key: str) -> str:
+    return " ".join(stat_key.split()).lower()
+
+
+def resolve_measure_in(stat_key: str, stats: list[dict[str, Any]], country: str) -> tuple[str, dict[str, str] | None]:
+    """Pure. (key, note): the registered key `stat_key` names, and for a measure phrase in MEASURE_ALIASES the proxy fields
+    {resolved_from, resolved_to, note} to put in the reply. A key or exact label resolves as resolve_stat_key_in does, with no note.
+    A phrase whose target key is not in `stats` is not an alias: it falls through to resolve_stat_key_in's error, which names the keys."""
+    try:
+        return resolve_stat_key_in(stat_key, stats, country), None
+    except ArgumentError:
+        target = MEASURE_ALIASES.get(_measure_phrase(stat_key))
+        if target is None or target[0] not in {s.get("key") for s in stats if isinstance(s, dict)}:
+            raise
+        key, proxy = target
+        return key, {"resolved_from": stat_key, "resolved_to": key, "note": proxy}
+
+
+def resolve_measure(stat_key: str, country: str = "ireland") -> tuple[str, dict[str, str] | None]:
+    """resolve_measure_in against the country's own catalogue: one list_datasets call."""
+    return resolve_measure_in(stat_key, list_datasets(country=normalize_country(country)), normalize_country(country))
 
 
 def ranking_provenance(data: dict[str, Any]) -> dict[str, Any]:

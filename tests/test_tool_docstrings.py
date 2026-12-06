@@ -11,10 +11,15 @@ Run:
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import net_guard  # noqa: E402
+
+net_guard.activate()
 
 from statsmapped_mcp import server
 
@@ -55,6 +60,12 @@ def main() -> int:
               "`explain_metric`" in by_name["query_data"].split("\n\n")[0]
               and "`compare`" in by_name["query_data"].split("\n\n")[0])
         check("compare points to query_data", "`query_data`" in by_name["compare"].split("\n\n")[0])
+    # #5860: an empty or ambiguous reply carries `reason` and `try_instead`, and an area name that matches several
+    # areas returns `status: "ambiguous_area"`; the description is all an agent reads before calling, so it names them.
+    for tool_name in ("query_data", "compare", "notable_changes"):
+        if tool_name in names:
+            for word in ("reason", "try_instead", "ambiguous_area"):
+                check(f"{tool_name}: description names `{word}`", re.search(rf"\b{word}\b", by_name[tool_name]) is not None)
     if failures:
         print(f"FAILED {len(failures)} checks:")
         for f in failures:

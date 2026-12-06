@@ -46,7 +46,7 @@ equivalent `mcp.json`):
 
 ## Tools
 
-6 tools (consolidated from an original 9 -- `query_data` and `compare` are each one tool with a
+10 tools (consolidated from an original 9 -- `query_data` and `compare` are each one tool with a
 few modes, chosen by which arguments you give, rather than several near-identical single-purpose
 ones). Every tool takes a `country` argument (`"ireland"` or `"united-kingdom"`, default
 `"ireland"`) — Ireland and the UK track different datasets and geography levels, so call
@@ -93,6 +93,26 @@ ones). Every tool takes a `country` argument (`"ireland"` or `"united-kingdom"`,
 - **`notable_changes(limit=8, stat_key=None, geography_id=None, country="ireland")`** — the
   statistical movements StatsMapped flagged as notable, newest first (`limit` 1 to 50), optionally
   narrowed to one stat or one area. They are movements, not verdicts on what they mean.
+- **`local_intelligence(view="relative_performance", stat_key=None, years=None, recipe=None, window=None, stat_a=None, stat_b=None, gap_definition=None, county=None, country="ireland")`**
+  — where an Irish county stands against the others. `view="relative_performance"` takes `stat_key`
+  and `years` (`"2019,2020,2021"`) and returns rank, percentile, rank_range and a verdict per
+  county (INSUFFICIENT below 15 counties, with no ranks); `view="divergence"` takes `window`
+  (`"2016,2022"`) and a registered `recipe`, or a free-form `stat_a` + `stat_b` + `gap_definition`
+  pair (exploratory, never above QUALIFY). `county` adds a `focus`. Each cell's `basis` says how it was formed.
+  Positions, not judgements. Ireland only.
+- **`tender_context(question, county, value_min=None, context_stat=None, limit=5, country="ireland")`**
+  — public procurement in one Irish county, joined through each award's `local_authority_id`. `question` is
+  `top_cpv_by_value`, `single_bid_rate_vs_national`, `recent_awards_over_value` (needs `value_min`, euro) or
+  `spend_with_county_context` (needs `context_stat`: `sale_price` or `avg_weekly_rent_census`). Where the
+  join finds nothing (`local_authority_id` is NULL for most awards) the answer is `status: "not_joinable"`, never a zero.
+  Every answer carries a `receipt` and `licences` (eTenders and TED are CC-BY 4.0; a county context figure that is ShareAlike, restricted or unchecked
+  carries a `licence_caveat`). An ok answer carries a `coverage_note`: only about 31 councils have local_authority_id, so figures are attributed rows only and understate totals. No supplier name is returned or accepted. Ireland only.
+- **`canon_graph(node, depth=2, country="ireland")`**
+  — the data-estate neighbours of one node in StatsMapped's knowledge graph (tables, columns, stats, sources, datasets),
+  `depth` 1 to 5. Returns ids and kinds only, never an internal (seat, role or other ops) node, an edge or a provenance column.
+  It refuses with `STALE` when the graph's freshness check is missing or old, rather than answering from a stale graph.
+- **`brief_me_on_county(county, limit=5, country="ireland")`**
+  — one paragraph on one Irish county, with the figures behind it; each carries its source, date and caveat. An unknown county is an error, never an invented brief. Ireland only.
 
 **Citing an answer.** A single-figure answer (`query_data` with both arguments, `compare` with
 `pair_key`, `explain_metric`) carries `attribution`: the publisher's own required wording when the

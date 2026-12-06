@@ -28,6 +28,10 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import net_guard  # noqa: E402
+
+net_guard.activate()
 
 from statsmapped_mcp import client
 

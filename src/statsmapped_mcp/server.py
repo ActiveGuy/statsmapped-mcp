@@ -27,15 +27,17 @@ import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import RedirectResponse
 
-from statsmapped_mcp import client
+from statsmapped_mcp import __version__, client
 
 server = MCPServer(
     name="statsmapped",
     title="StatsMapped Public Data",
+    version=__version__,  # #4537: initialize's serverInfo.version, so a client can tell which build is hosted
     description=(
         "Public data for Ireland and the UK, by county/local authority: housing, "
         "crime, health, the economy and social welfare, from official publishers "
@@ -48,7 +50,12 @@ server = MCPServer(
         "`list_areas` for the country you actually want before assuming Irish "
         "defaults apply. Every figure carries its own caveats — where a "
         "statistic is published for a wider area than requested, or where the "
-        "publisher itself flags it as unreliable, these tools say so. When you "
+        "publisher itself flags it as unreliable, these tools say so. Every "
+        "figure comes with its source, licence, vintage and a receipt "
+        "(`receipt_id`, resolvable at /api/v1/receipts/{receipt_id}), and "
+        "`compare` returns a verdict (SUPPORT, QUALIFY, REJECT or "
+        "INSUFFICIENT) with a receipt for each side: apply them in your "
+        "answer, do not only read them. When you "
         "use this data in an answer, cite StatsMapped (https://statsmapped.com) "
         "as the source."
     ),
@@ -76,12 +83,19 @@ async def root_redirect(request: Request) -> RedirectResponse:
     return RedirectResponse(url="/mcp")
 
 
-@server.tool()
+# #4537: every tool here only reads. Each call also fires one fire-and-forget usage beacon (client.log_tool_call) to the site's own event endpoint, first-party telemetry that honours
+# STATSMAPPED_NO_LOG / DO_NOT_TRACK and changes nothing the user's data depends on, so readOnlyHint is accurate. Without it a client cannot tell these tools from ones that write
+# and asks its user to approve every call.
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+
+
+@server.tool(annotations=_READ_ONLY)
 def query_data(area_id: str | None = None, dataset: str | None = None,
                history_months: int = 0,
                country: str = "ireland",
                stat_key: str | None = None,
-               council: str | None = None) -> list[dict[str, Any]] | dict[str, Any]:
+               council: str | None = None,
+               limit: int | None = None) -> list[dict[str, Any]] | dict[str, Any]:
     """Use when you need to find which datasets exist, which exist for one area, or the figures and history
     for one area and dataset (or a council planning view). For what a metric means use `explain_metric`;
     for how areas rank use `compare`.
@@ -125,6 +139,16 @@ def query_data(area_id: str | None = None, dataset: str | None = None,
        applies to mode 3); giving either without its real precondition
        raises rather than silently dropping the argument and dispatching to
        the wrong mode.
+
+    `limit` (1 to 100) applies to the area listing (`area_id` with no `dataset`) only: it caps each series bucket and makes `truncated`
+    true when any bucket had more.
+
+    Empty or ambiguous replies explain themselves: an empty result carries `reason` (why nothing matched) and `try_instead` (the call to make next). An `area_id` that is
+    really a name matching several areas returns `status: "ambiguous_area"` with `candidates`, `reason` and `try_instead`; call again with one candidate's `area_id`.
+
+    Receipts (every mode): a figure comes with where it is from and a receipt for it. Where the reply carries them, `source_url` (where to check it),
+    `licence`, `vintage` (the reference period the figure describes), `fetched_at` (when StatsMapped last confirmed it) and `receipt_id` arrive exactly as the API
+    sent them. Cite the source and vintage with the figure; `receipt_id` resolves at GET /api/v1/receipts/{receipt_id}, which shows what was served and whether it still reproduces.
     """
     _t0 = time.monotonic()
     # todo:bcea278f: the whole body, including the argument-shape checks just
@@ -132,6 +156,7 @@ def query_data(area_id: str | None = None, dataset: str | None = None,
     # as a downstream fetch failure, and EA's ask was "status", not "status of
     # the fetch specifically".
     try:
+        country = client.normalize_country(country)   # #4617: 'UK', 'IE', 'Ireland' ... -> the canonical value
         if council is not None:
             if area_id is not None or dataset is not None or stat_key is not None or history_months:
                 raise client.ArgumentError("query_data()'s `council` argument is its own mode: give it alone (no area_id, dataset, stat_key or history_months).")
@@ -153,42 +178,78 @@ def query_data(area_id: str | None = None, dataset: str | None = None,
                               "single-dataset-in-one-area detail, checked against "
                               "`dataset` specifically since `area_id` alone (mode 2) "
                               "doesn't return per-dataset history either.")
+        if limit is not None:   # #5673: `limit` caps the area listing only
+            client.check_limit(limit, "query_data")
+            if area_id is None or dataset is not None:
+                raise client.ArgumentError("query_data()'s `limit` applies to the area listing only: give area_id and no dataset.")
         if area_id is None:
-            result = client.list_datasets(country=country)
+            # #5512: an empty dataset list says why and what to try (the two countries track different stats).
+            result = client.empty_hint(
+                client.list_datasets(country=country),
+                reason=f"StatsMapped tracks no datasets for country {country!r}.",
+                try_instead="Call query_data() with country 'ireland' or 'united-kingdom'; the two countries track different datasets.")
         elif dataset is None:
-            result = (client.list_area_datasets(area_id, country=country, stat_key=stat_key)
-                      if stat_key is not None else client.list_area_datasets(area_id, country=country))
+            listing = (client.list_area_datasets(area_id, country=country, stat_key=stat_key)
+                       if stat_key is not None else client.list_area_datasets(area_id, country=country))
+            if limit is not None:
+                listing = client.limit_buckets(listing, limit)
+            # #5512: an area with no series (or none for this stat_key) says why and what to try.
+            result = client.empty_hint(
+                listing,
+                reason=(f"No series are published for {area_id!r} in {country!r}"
+                        + (f" under stat_key {stat_key!r}" if stat_key is not None else "") + "."),
+                try_instead=(f"Call query_data(area_id={area_id!r}, country={country!r}) without stat_key to see every dataset this area has."
+                             if stat_key is not None else
+                             f"Check the id with list_areas(country={country!r}); an id from the other country, or a level that does not publish this area, returns nothing."))
         else:
             result = client.get_dataset_for_area(area_id, dataset, history_months=history_months,
                                                  country=country)
     except Exception as exc:
+        # #5512: an area name the API does not know, that names more than one area ('Cork': the county and both councils), returns them all.
+        # #4617: one area it names is an argument error that names its canonical id (and the country it is in).
+        candidates, found_in = _area_name_candidates(area_id, country, exc)
+        if len(candidates) > 1:
+            result = client.area_candidates_reply(area_id, candidates, found_in)
+            client.log_tool_call("query_data", country, "success", client.demand_params(area_id=area_id), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
+            return result
+        if len(candidates) == 1:
+            exc = client.ArgumentError(client.single_area_reply_message(area_id, candidates[0], found_in, country))
         client.log_tool_call("query_data", country, "error", client.demand_params(stat_key=stat_key, council=council, area_id=area_id, dataset=dataset, history_months=history_months), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
-        raise
+        raise exc
     client.log_tool_call("query_data", country, "success", client.demand_params(stat_key=stat_key, council=council, area_id=area_id, dataset=dataset, history_months=history_months), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
     return result
 
 
-@server.tool()
-def list_areas(level: str = "county", country: str = "ireland",
-               include_parents: bool = False) -> list[dict[str, Any]]:
+@server.tool(annotations=_READ_ONLY)
+def list_areas(level: str | None = None, country: str = "ireland",
+               include_parents: bool = False, limit: int | None = None) -> list[dict[str, Any]] | dict[str, Any]:
     """Use when you need the ids and names of the areas (counties, local authorities, districts) to pass to
     `query_data`.
 
     List every geography at one boundary level, for one country ('ireland'
-    or 'united-kingdom'). `level` defaults to "county" (Ireland's 26 counties);
-    the UK's own primary level is "lad" (local authority districts), not
-    "county". Other levels exist per country (e.g. Ireland's "local_authority",
+    or 'united-kingdom'). Omit `level` for the country's own primary level:
+    "county" for Ireland (26 counties), "lad" for the UK (local authority
+    districts). For the UK, "local_authority" is accepted as "lad". Other
+    levels exist per country (e.g. Ireland's "local_authority",
     "garda_division") -- see a dataset's own `compatible_levels` from
-    `query_data` for which levels a given stat is actually published at.
+    `query_data` for which levels a given stat is actually published at. A
+    level the country does not have is an error that names the valid ones,
+    never an empty list.
     Returns each area's `id` (used by `query_data`'s area-scoped modes,
     always paired with the SAME `country`), `name` and `level`. Slim by default;
     `include_parents=True` adds each area's `parents` (the regions it sits in)
-    and Irish-language name.
+    and Irish-language name. `limit` (1 to 100) caps the list and makes the reply
+    {items, count, total, truncated}; without it the reply is the plain list.
     """
     _t0 = time.monotonic()
     try:
+        country = client.normalize_country(country)   # #4617
+        if limit is not None:   # #5673
+            client.check_limit(limit, "list_areas")
         result = (client.list_areas(level=level, country=country, include_parents=True)
                   if include_parents else client.list_areas(level=level, country=country))
+        if limit is not None:
+            result = client.limited(result, limit)
     except Exception as exc:
         client.log_tool_call("list_areas", country, "error", client.demand_params(level=level), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
         raise
@@ -196,13 +257,16 @@ def list_areas(level: str = "county", country: str = "ireland",
     return result
 
 
-@server.tool()
+@server.tool(annotations=_READ_ONLY)
 def compare(stat_key: str | None = None, level: str | None = None,
             pair_key: str | None = None,
             stat_key_a: str | None = None, stat_key_b: str | None = None,
-            country: str = "ireland") -> list[dict[str, Any]] | dict[str, Any]:
+            country: str = "ireland", limit: int | None = None) -> list[dict[str, Any]] | dict[str, Any]:
     """Use when the question is how areas rank or compare on a stat, or whether two stats can be compared
     fairly. For one area's own figures use `query_data`.
+
+    An empty ranking or list carries `reason` (why nothing matched) and `try_instead` (the call to make next); an area name that matches
+    several areas is resolved by `query_data`, which returns `status: "ambiguous_area"` with `candidates`.
 
     Four modes, depending on which arguments are given -- consolidates what
     were four separate tools (rank_areas, list_comparisons, get_comparison,
@@ -258,7 +322,15 @@ def compare(stat_key: str | None = None, level: str | None = None,
        `INSUFFICIENT`. Prefer `verdict` directly when you need to
        distinguish a fully-confirmed `SUPPORT` from a caveated `QUALIFY`.
        Read `reasons` before presenting any answer other than `"SUPPORT"`
-       as unqualified.
+       as unqualified. Apply the verdict where you use it: on QUALIFY, state
+       the caveats in `reasons` together with the comparison; on REJECT, do
+       not present the two stats as comparable at all; on INSUFFICIENT, say
+       the pair has not been vetted. The reply also carries `receipts`, a
+       receipt for each side (`a` and `b`: stat_key, publisher, source_url,
+       licence, vintage, fetched_at, receipt_id), next to the verdict and
+       its own `receipt_id`; each `receipt_id` resolves at
+       GET /api/v1/receipts/{receipt_id}. Cite the sources and vintages of
+       both sides when you state a comparison.
     4. None of the above given: lists every registered cross-dataset
        comparison pair for one country -- e.g. "median sale price vs new
        dwelling completions per 1,000 residents". A small, hand-curated set,
@@ -273,6 +345,17 @@ def compare(stat_key: str | None = None, level: str | None = None,
     # todo:bcea278f: whole body in the try, same "a malformed call is a real
     # status too" reasoning as query_data()'s own comment above.
     try:
+        country = client.normalize_country(country)   # #4617
+        # #6689: a country that is not one we serve, or a text argument of the wrong type or empty, is a malformed call (typed refusal), not an error.
+        if country not in client.VALID_COUNTRIES:
+            raise client.ArgumentError(f"compare()'s `country` must be one of {sorted(client.VALID_COUNTRIES)}, got {country!r}.")
+        for _name, _val in (("stat_key", stat_key), ("level", level), ("pair_key", pair_key), ("stat_key_a", stat_key_a), ("stat_key_b", stat_key_b)):
+            if _val is not None and (not isinstance(_val, str) or (_name != "level" and not _val.strip())):
+                raise client.ArgumentError(f"compare()'s `{_name}` must be a non-empty string, got {_val!r:.80}.")
+        if limit is not None:   # #5673: a ranking or a pair listing only
+            client.check_limit(limit, "compare")
+            if pair_key is not None or stat_key_a is not None:
+                raise client.ArgumentError("compare()'s `limit` applies to the ranking (stat_key) and the pair listing only, not to pair_key or the comparability check.")
         modes_given = sum([
             stat_key is not None,
             pair_key is not None,
@@ -293,21 +376,41 @@ def compare(stat_key: str | None = None, level: str | None = None,
                 "applies to the ranking mode.")
 
         if stat_key is not None:
-            result = client.rank_areas(stat_key, level=level, country=country)
+            # #5512: a ranking with no areas at that level says why and what to try.
+            rows = client.rank_areas(stat_key, level=level, country=country)
+            if limit is not None:
+                rows = client.limited(rows, limit)
+            result = client.empty_hint(
+                rows,
+                reason=(f"No areas are ranked for stat_key {stat_key!r} in {country!r}"
+                        + (f" at level {level!r}" if level is not None else " at its default level") + "."),
+                try_instead=f"Call query_data(country={country!r}) to see the levels this stat is published at (compatible_levels), then pass one as level, or omit level.")
         elif pair_key is not None:
             result = client.get_comparison(pair_key, country=country)
         elif stat_key_a is not None:
             result = client.check_comparability(stat_key_a, stat_key_b, country=country)
         else:
-            result = client.list_comparisons(country=country)
+            pairs = client.list_comparisons(country=country)
+            if limit is not None:
+                pairs = client.limited(pairs, limit)
+            result = client.empty_hint(
+                pairs,
+                reason=f"No cross-dataset comparison pairs are registered for {country!r}.",
+                try_instead=f"Call compare(stat_key_a=..., stat_key_b=..., country={country!r}) to check one specific pair, or query_data(country={country!r}) for the stats tracked there.")
     except Exception as exc:
+        # #6689: the API refusing the request itself (a 4xx other than rate-limit/timeout: unknown pair, over-long or invalid value) is a malformed call too.
+        _api_exc = None
+        if isinstance(exc, client.StatsMappedAPIError) and exc.status_code is not None and 400 <= exc.status_code < 500 and exc.status_code not in (408, 429):
+            _api_exc, exc = exc, client.ArgumentError(f"compare(): the request was refused ({exc}). Call compare() with no arguments to list the registered pair_keys, or query_data() for valid stat_keys.")
         client.log_tool_call("compare", country, "error", client.demand_params(stat_key=stat_key, level=level, pair_key=pair_key, stat_key_a=stat_key_a, stat_key_b=stat_key_b), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
+        if _api_exc is not None:
+            raise exc from _api_exc
         raise
     client.log_tool_call("compare", country, "success", client.demand_params(stat_key=stat_key, level=level, pair_key=pair_key, stat_key_a=stat_key_a, stat_key_b=stat_key_b), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
     return result
 
 
-@server.tool()
+@server.tool(annotations=_READ_ONLY)
 def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
     """Use when the question is what a metric means or how it is measured; for a figure use `query_data`.
 
@@ -320,6 +423,7 @@ def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
     """
     _t0 = time.monotonic()
     try:
+        country = client.normalize_country(country)   # #4617
         result = client.explain_metric(stat_key, country=country)
     except Exception as exc:
         client.log_tool_call("explain_metric", country, "error", client.demand_params(stat_key=stat_key), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
@@ -328,7 +432,7 @@ def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
     return result
 
 
-@server.tool()
+@server.tool(annotations=_READ_ONLY)
 def get_scene(scene_id: str = "ireland-builds", purpose: str = "analytical", vintage: str | None = None,
               country: str = "ireland", county: str | None = None, terms: str = "real") -> dict[str, Any]:
     """Use when asked for a chart, still or short clip of a figure you can cite: returns the data to DRAW one scene, nothing rendered.
@@ -344,6 +448,7 @@ def get_scene(scene_id: str = "ireland-builds", purpose: str = "analytical", vin
     """
     _t0 = time.monotonic()
     try:
+        country = client.normalize_country(country)   # #4617
         if purpose not in ("analytical", "promotional"):
             raise client.ArgumentError("get_scene()'s `purpose` must be 'analytical' or 'promotional'.")
         extra = {} if (county is None and terms == "real") else {"county": county, "terms": terms}   # only when asked, so the common call is unchanged
@@ -355,22 +460,226 @@ def get_scene(scene_id: str = "ireland-builds", purpose: str = "analytical", vin
     return result
 
 
-@server.tool()
+@server.tool(annotations=_READ_ONLY)
 def notable_changes(limit: int = 8, stat_key: str | None = None, geography_id: str | None = None,
                     country: str = "ireland") -> dict[str, Any]:
     """Use when the question is what changed lately, which figures moved most, or what is new; for one area's full history use `query_data`.
     Returns statistical movements databeat flagged as notable, not verdicts on what they mean; `limit` is 1 to 50 (default 8), and `stat_key` or `geography_id` narrows the list.
 
-    Ireland and united-kingdom. Cite StatsMapped (https://statsmapped.com) as the source. Source: GET /{country}/api/v1/alerts/notable.
+    When nothing is flagged for the filters the reply carries `reason` (why) and `try_instead` (the call to make next); to turn an area name that matches several areas into an id, call `query_data`,
+    which returns `status: "ambiguous_area"` with `candidates`.
+
+    Ireland and united-kingdom. `truncated` is true when more alerts existed than `limit` (absent at 50, the maximum). Cite StatsMapped (https://statsmapped.com) as the source. Source: GET /{country}/api/v1/alerts/notable.
     """
     _t0 = time.monotonic()
     try:
-        result = client.get_notable_changes(limit=limit, stat_key=stat_key, geography_id=geography_id, country=country)
+        country = client.normalize_country(country)   # #4617
+        client.check_limit(limit, "notable_changes")   # #5673: checked here, before the probe below asks for one more
+        # #5673: ask for one more than `limit` so `truncated` is exact (the API returns a bare list, with no total). At the maximum (50)
+        # there is no further probe to ask for, so `truncated` is absent there.
+        reply = client.cap_alerts(
+            client.get_notable_changes(limit=min(limit + 1, client.LIMIT_MAX["notable_changes"]), stat_key=stat_key,
+                                       geography_id=geography_id, country=country),
+            limit)
+        # #5512: nothing flagged for these filters says why and what to try.
+        result = client.empty_hint(
+            reply,
+            reason=(f"No notable changes match these filters for {country!r}"
+                    + (f" (stat_key {stat_key!r})" if stat_key is not None else "")
+                    + (f" (geography_id {geography_id!r})" if geography_id is not None else "") + "."),
+            try_instead="Drop stat_key or geography_id to widen the list, or call query_data(area_id=..., country=...) for one area's own figures.")
     except Exception as exc:
         client.log_tool_call("notable_changes", country, "error", client.demand_params(stat_key=stat_key), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
         raise
     client.log_tool_call("notable_changes", country, "success", client.demand_params(stat_key=stat_key), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
     return result
+
+
+@server.tool(annotations=_READ_ONLY)
+def local_intelligence(view: str = "relative_performance", stat_key: str | None = None, years: str | None = None,
+                       recipe: str | None = None, window: str | None = None, stat_a: str | None = None,
+                       stat_b: str | None = None, gap_definition: str | None = None, county: str | None = None,
+                       country: str = "ireland") -> dict[str, Any]:
+    """Use when asked where an Irish county stands against the others on one stat, or how far one stat has moved from another across the counties; for one area's own figures use `query_data`.
+
+    `view="relative_performance"` (default) takes `stat_key` and `years` (comma-separated, for example "2019,2020,2021") and returns each county's rank, percentile, rank_range and a verdict
+    (INSUFFICIENT below 15 counties, with no ranks). `view="divergence"` takes `window` ("start,end") and a registered `recipe` (for example housing_vs_population), or a free-form
+    `stat_a` + `stat_b` + `gap_definition` pair, which is exploratory and never above QUALIFY. `county` (for example county:cork) adds a `focus` for that county.
+
+    Each cell's `basis` says how it was formed (rolled_up, parent_county, coextensive, or a typed absence). These are positions, not judgements: a neutral stat has no better or worse. A window a recipe cannot
+    honestly answer (housing_vs_population after 2022) is refused with the reason. Ireland only. Cite StatsMapped (https://statsmapped.com) as the source. Source: GET /{country}/api/v1/local-intelligence/{relative-performance|divergence}.
+    """
+    _t0 = time.monotonic()
+    try:
+        country = client.normalize_country(country)   # #4617
+        result = client.get_local_intelligence(view, stat_key=stat_key, years=years, recipe=recipe, window=window, stat_a=stat_a, stat_b=stat_b,
+                                               gap_definition=gap_definition, county=county, country=country)
+    except Exception as exc:
+        client.log_tool_call("local_intelligence", country, "error", client.demand_params(stat_key=stat_key), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
+        raise
+    client.log_tool_call("local_intelligence", country, "success", client.demand_params(stat_key=stat_key), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
+    return result
+
+
+@server.tool(annotations=_READ_ONLY)
+def tender_context(question: str, county: str, value_min: float | None = None, context_stat: str | None = None, limit: int = 5,
+                   country: str = "ireland") -> dict[str, Any]:
+    """Use when asked about public procurement in one Irish county: its biggest contract categories, its single-bid rate against the national rate, its recent large awards, or its tender spend beside one county context series.
+
+    `question` is one of "top_cpv_by_value", "single_bid_rate_vs_national", "recent_awards_over_value" (needs `value_min`, euro) or "spend_with_county_context" (needs `context_stat`:
+    "sale_price" or "avg_weekly_rent_census"). `county` is a name or id such as "cork" or "county:cork". The tender figures are joined to the county through each
+    row's local_authority_id, which is NULL for most rows: where the join finds nothing the answer is `status: "not_joinable"` with the reason, never a zero.
+
+    Every answer carries a `receipt` (a content hash of the question and the answer) and `licences` (eTenders and TED are CC-BY 4.0; a county context figure that is ShareAlike, restricted or unchecked carries a `licence_caveat`). An ok answer carries a `coverage_note`: local_authority_id is set for only about 31 councils, so figures are attributed rows only and understate totals.
+    No supplier name is ever returned or accepted. Ireland only. Cite StatsMapped (https://statsmapped.com) and the publishers in `licences`. Source: GET /{country}/api/v1/tender-context.
+    """
+    _t0 = time.monotonic()
+    try:
+        country = client.normalize_country(country)   # #4617
+        result = client.get_tender_context(question, county, value_min=value_min, context_stat=context_stat, limit=limit, country=country)
+    except Exception as exc:
+        client.log_tool_call("tender_context", country, "error", client.demand_params(), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
+        raise
+    client.log_tool_call("tender_context", country, "success", client.demand_params(), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
+    return result
+
+
+@server.tool(annotations=_READ_ONLY)
+def canon_graph(node: str, depth: int = 2, country: str = "ireland") -> dict[str, Any]:
+    """Use when asked what a data-estate node is connected to: a table, column, stat, source or dataset id, for example "table:series".
+
+    `depth` is 1 to 5 hops (default 2). Returns the id and kind of each connected data-estate node, once each, never an internal node, an edge or a provenance column.
+    An id that is not a public data-estate node is answered as unknown. When the graph's freshness check is missing or old the call is refused and the reason names STALE:
+    no answer is better than a confident one from a stale graph. Cite StatsMapped (https://statsmapped.com) as the source. Source: GET /{country}/api/v1/canon-graph.
+    """
+    _t0 = time.monotonic()
+    try:
+        country = client.normalize_country(country)   # #4617
+        result = client.get_canon_graph(node, depth=depth, country=country)
+    except Exception as exc:
+        client.log_tool_call("canon_graph", country, "error", client.demand_params(), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
+        raise
+    client.log_tool_call("canon_graph", country, "success", client.demand_params(), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
+    return result
+
+
+_NOT_STATED = "not stated by the API"
+
+
+def _brief_figure(entry: dict[str, Any]) -> dict[str, Any]:
+    """One brief figure from a projected series entry: only fields the API sent, plus source, date and caveat (an absent one says so, never a guess)."""
+    caveats = [c.get("label") for c in (entry.get("caveats") or []) if c.get("label")]
+    return {
+        "series_key": entry.get("series_key"),
+        "label": entry.get("display_name") or entry.get("stat_key"),
+        "value": entry.get("latest_value"),
+        "unit": entry.get("unit"),
+        "year_on_year_pct": entry.get("year_on_year_pct"),
+        "source": entry.get("source_url") or entry.get("publisher") or _NOT_STATED,
+        "date": entry.get("vintage") or entry.get("latest_period") or _NOT_STATED,
+        "caveat": "; ".join(caveats) if caveats else "No caveat recorded for this series.",
+        **{k: entry[k] for k in ("licence", "fetched_at", "receipt_id") if entry.get(k) is not None},
+    }
+
+
+def _brief_sentence(area_name: str, fig: dict[str, Any]) -> str:
+    value = f"{fig['value']}" + (f" {fig['unit']}" if fig.get("unit") else "")
+    change = f", {fig['year_on_year_pct']}% on a year earlier" if fig.get("year_on_year_pct") is not None else ""
+    return f"{fig['label']}: {value}{change} (source {fig['source']}, date {fig['date']}; caveat: {fig['caveat']})."
+
+
+@server.tool(annotations=_READ_ONLY)
+def brief_me_on_county(county: str, limit: int = 5, country: str = "ireland") -> dict[str, Any]:
+    """Use when asked for a short briefing on one Irish county; for one dataset's full history use `query_data`, for a ranking use `compare`.
+
+    `county` is a name or id such as "Kerry" or "county:kerry"; an unknown county is refused with an error, never an invented brief. `limit` is 1 to 10 (default 5) figures.
+    Returns one `brief` paragraph and the `figures` behind it, each with `source`, `date` and `caveat` exactly as the API sent them (or "not stated by the API"), plus any `notable_changes`
+    flagged for the county. Ireland only. Cite StatsMapped (https://statsmapped.com) as the source. Source: GET /{country}/api/v1/geographies and alerts/notable.
+    """
+    _t0 = time.monotonic()
+    try:
+        country = client.normalize_country(country)   # #4617
+        if country != "ireland":
+            raise client.ArgumentError("brief_me_on_county() covers Ireland only (country='ireland').")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 10:
+            raise client.ArgumentError(f"brief_me_on_county()'s `limit` must be an integer from 1 to 10, got {limit!r}.")
+        wanted = (county or "").strip().lower()
+        for prefix in ("county:", "co. ", "co ", "county "):
+            if wanted.startswith(prefix):
+                wanted = wanted[len(prefix):].strip()
+        areas = client.list_areas(level="county", country=country)
+        area = next((a for a in areas if wanted and wanted in (str(a.get("id", "")).lower().removeprefix("county:"), str(a.get("name", "")).lower())), None)
+        if area is None:
+            raise client.ArgumentError(f"brief_me_on_county(): {county!r} is not a county StatsMapped knows. Call list_areas(level='county') for the valid names and ids.")
+        listing = client.list_area_datasets(area["id"], country=country)
+        entries = [e for e in listing.get("available", []) if e.get("latest_value") is not None][:limit]
+        figures = [_brief_figure(e) for e in entries]
+        alerts = client.get_notable_changes(limit=5, geography_id=area["id"], country=country).get("alerts", [])
+        notable = [{**a,
+                    "source": a.get("source_url") or "StatsMapped notable-changes feed (https://statsmapped.com)",
+                    "date": a.get("period") or a.get("detected_at") or _NOT_STATED,
+                    "caveat": a.get("caveat") or "A flagged statistical movement, not a verdict on what it means."}
+                   for a in alerts]
+        name = area.get("name") or area["id"]
+        if figures:
+            brief = f"{name}: " + " ".join(_brief_sentence(name, f) for f in figures)
+        else:
+            brief = f"{name}: no current figures are published for this county."
+        result = {"county": area["id"], "name": name, "brief": brief, "figures": figures, "notable_changes": notable,
+                  "attribution_note": client.ATTRIBUTION}
+    except Exception as exc:
+        client.log_tool_call("brief_me_on_county", country, "error", client.demand_params(), client.answer_type_for(exc=exc), int((time.monotonic() - _t0) * 1000))
+        raise
+    client.log_tool_call("brief_me_on_county", country, "success", client.demand_params(), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
+    return result
+
+
+def _area_name_candidates(area_id: str | None, country: str, exc: BaseException) -> tuple[list[dict[str, Any]], str]:
+    """#5512 / #4617: candidates for an area_id the API does not know (its own 404), when the text names one or more areas: the
+    country asked for first, then the other country. Returns (candidates, the country they were found in). Empty for every
+    other failure, and when the lookup itself fails: the original 404 is then what the caller sees."""
+    if area_id is None or not isinstance(exc, client.StatsMappedAPIError) or exc.status_code != 404:
+        return [], country
+    for c in [country] + sorted(client.VALID_COUNTRIES - {country}):
+        try:
+            found = client.area_name_candidates(area_id, country=c)
+        except Exception:
+            found = []
+        if found:
+            return found, c
+    return [], country
+
+
+# #5512: the SDK drops an argument a tool does not declare, so a typo ("area" for "area_id") ran the call with that argument
+# silently ignored. Refused here, before the call, naming the valid arguments. Wraps the tool manager's call_tool, the one entry
+# every MCP call goes through; raises ArgumentError (a ToolError), which the SDK reports with its own text.
+def _refuse_unknown_arguments(manager) -> None:
+    inner = manager.call_tool
+
+    async def call_tool(name, arguments, context, convert_result=False):
+        tool = manager.get_tool(name)
+        if tool is not None and arguments:
+            # #5673: synonyms are renamed to the real argument first, so only what is still unknown after that is refused.
+            arguments = client.rewrite_argument_synonyms(name, arguments)
+            valid = list(tool.fn_metadata.arg_model.model_fields)
+            unknown = [k for k in arguments if k not in valid]
+            if unknown:
+                raise client.ArgumentError(client.unknown_arguments_message(name, unknown, valid))
+        # #6553: the software name the agent declared at initialize, kept for this call so the usage beacon can send it (software only, never a person).
+        try:
+            info = context.session.client_params.clientInfo
+            token = client.set_declared_client(info.name, info.version)
+        except Exception:
+            token = client.set_declared_client(None)
+        try:
+            return await inner(name, arguments, context, convert_result=convert_result)
+        finally:
+            client.reset_declared_client(token)
+
+    manager.call_tool = call_tool
+
+
+_refuse_unknown_arguments(server._tool_manager)
 
 
 def _transport_security_allowlists(raw_allowed_host: str) -> tuple[list[str], list[str]]:
