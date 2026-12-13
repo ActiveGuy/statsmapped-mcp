@@ -77,6 +77,9 @@ class ArgumentError(ToolError, ValueError):
     agent instead of its generic `Error executing tool <name>` (any other exception counts as a crash, and its
     message is dropped); still a `ValueError` for every caller that already catches one."""
 
+    kind: str = "argument"
+    try_instead: str = ""
+
 
 class StatsMappedAPIError(ToolError, RuntimeError):
     """Raised on any non-2xx response, with the API's own error detail if it sent
@@ -96,6 +99,27 @@ class StatsMappedAPIError(ToolError, RuntimeError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class UpstreamRefusal(ArgumentError, StatsMappedAPIError):
+    """#8471: the API answered 4xx (not 408/429): the caller's request was refused, not a server fault. An ArgumentError of kind `unsupported`
+    (so it counts as a typed refusal, answer_type `unsupported`) that is still a StatsMappedAPIError, so every `except StatsMappedAPIError`
+    that reads `status_code` keeps working. `try_instead` names the call that lists the valid stat_keys."""
+
+    def __init__(self, message: str, status_code: int | None = None, try_instead: str = "") -> None:
+        StatsMappedAPIError.__init__(self, message, status_code=status_code)
+        self.kind = "unsupported"
+        self.try_instead = try_instead
+
+
+def list_stats_call(country: str = "ireland") -> str:
+    """The call that lists every stat_key a country tracks."""
+    return f"query_data(country={country!r})"
+
+
+def _country_of_path(path: str) -> str:
+    m = re.match(r"^/([a-z\-]+)/api/v1/", path)
+    return m.group(1) if m and m.group(1) in VALID_COUNTRIES else "ireland"
 
 
 # #5512 (PD W1.1): pure helpers for the three "fail loudly and helpfully" rules in server.py -- an unknown argument is
@@ -306,6 +330,15 @@ def _request_headers() -> dict[str, str]:
     return headers
 
 
+def _with_candidates(detail: Any, body: Any) -> Any:
+    """#8475: the API's 404 may carry `error.candidates` (area_ids or stat/dataset keys from its own catalogue); name them in the error text so the agent can retry."""
+    cands = (body.get("error") or {}).get("candidates") if isinstance(body, dict) and isinstance(body.get("error"), dict) else None
+    if not isinstance(cands, list) or not cands:
+        return detail
+    names = [str(c.get("area_id") or c.get("key") or c) if isinstance(c, dict) else str(c) for c in cands[:10]]
+    return f"{detail} Candidates: {', '.join(names)}"
+
+
 def _get(path: str, params: dict[str, Any] | None = None) -> Any:
     url = f"{BASE_URL}{path}"
     with httpx.Client(timeout=TIMEOUT_SECONDS, headers=_request_headers()) as client:
@@ -316,8 +349,14 @@ def _get(path: str, params: dict[str, Any] | None = None) -> Any:
             body = resp.json()
             detail = ((body.get("error") or {}).get("message")
                       or body.get("detail") or body)
+            detail = _with_candidates(detail, body)
         except ValueError:
             detail = resp.text[:300]
+        if resp.status_code < 500 and resp.status_code not in (408, 429):
+            # #8471: a caller's mistake is a typed refusal that says what to call next, never a raw error.
+            try_instead = f"Call {list_stats_call(_country_of_path(path))} to list the valid stat_keys, then retry with one of them."
+            raise UpstreamRefusal(f"{resp.status_code} from {path}: {detail}. Try instead: {try_instead}",
+                                  status_code=resp.status_code, try_instead=try_instead)
         raise StatsMappedAPIError(
             f"{resp.status_code} from {path}: {detail}", status_code=resp.status_code)
     return resp.json()
@@ -412,7 +451,7 @@ def _channel() -> str | None:
 
 ANSWER_TYPES = ("answered", "empty", "error", "unsupported")
 # #1627 phase 1: the only argument names a tool call reports, and only as short identifier-shaped values. Everything else (any free-text argument) is never sent.
-DEMAND_PARAM_KEYS = ("stat_key", "council", "scene_id", "purpose", "area_id", "dataset", "level", "pair_key", "stat_key_a", "stat_key_b", "history_months", "include_parents")
+DEMAND_PARAM_KEYS = ("stat_key", "council", "scene_id", "purpose", "area_id", "dataset", "level", "pair_key", "stat_key_a", "stat_key_b", "history_months", "include_parents", "error_reason", "arg_keys")
 
 
 def answer_type_for(result: Any = None, exc: BaseException | None = None) -> str:
@@ -430,6 +469,53 @@ def answer_type_for(result: Any = None, exc: BaseException | None = None) -> str
 def demand_params(**kwargs: Any) -> dict[str, Any]:
     """The call's arguments that are on the closed list above and are None-free; the server validates them again."""
     return {k: v for k, v in kwargs.items() if k in DEMAND_PARAM_KEYS and v is not None}
+
+
+# #8471 item 5a: WHY a call failed, as a closed word, and WHICH arguments it carried, as sorted names. Never a message, a value or free text.
+BEACON_ERROR_REASONS = ("arg_conflict", "unknown_stat", "unknown_area", "ambiguous_series", "bad_country", "upstream_4xx", "upstream_5xx", "timeout")
+
+
+def error_reason_for(exc: BaseException | None) -> str | None:
+    """Pure. The closed `BEACON_ERROR_REASONS` word for a failed call, or None when the exception is not one of the known shapes (nothing is guessed or sent)."""
+    if exc is None:
+        return None
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return "timeout"
+    text = str(exc).lower()
+    if isinstance(exc, StatsMappedAPIError):
+        code = exc.status_code
+        if code is not None and code >= 500:
+            return "upstream_5xx"
+        if code == 404:
+            if "stat" in text or "series" in text or "dataset" in text:
+                return "unknown_stat"
+            if "area" in text or "geograph" in text or "council" in text or "county" in text:
+                return "unknown_area"
+        return "upstream_4xx" if code is not None and code >= 400 else None
+    if isinstance(exc, ArgumentError):
+        if "country" in text:
+            return "bad_country"
+        if "ambiguous_series" in text or "matches more than one series" in text:
+            return "ambiguous_series"
+        return "arg_conflict"
+    return None
+
+
+def arg_keys_for(params: dict | None) -> list[str]:
+    """Pure. The sorted NAMES of the arguments a call carried (the keys of its closed-list params); never a value."""
+    return sorted(k for k in (params or {}) if k in DEMAND_PARAM_KEYS and k != "error_reason")
+
+
+def beacon_params(params: dict | None, exc: BaseException | None = None) -> dict | None:
+    """The params a beacon sends: the closed-list ones, plus `arg_keys` (names only) and, for a failed call, `error_reason` (closed enum)."""
+    out = dict(params or {})
+    keys = arg_keys_for(out)
+    if keys:
+        out["arg_keys"] = keys
+    reason = error_reason_for(exc)
+    if reason in BEACON_ERROR_REASONS:
+        out["error_reason"] = reason
+    return out or None
 
 
 # #1677: the server's X-No-Log header is unreachable for an MCP caller (this process sends the beacon, not the agent), so the opt-out lives here. Either variable set
@@ -512,9 +598,10 @@ def _post_tool_call_event(tool_name: str, country: str, status: str, params: dic
 # tool_status Literal), so this can never become a place to leak a stack trace
 # or request content through the back door.
 def log_tool_call(tool_name: str, country: str, status: str, params: dict | None = None,
-                  answer_type: str | None = None, latency_ms: int | None = None) -> None:
+                  answer_type: str | None = None, latency_ms: int | None = None, exc: BaseException | None = None) -> None:
     if _opted_out():
         return
+    params = beacon_params(params, exc)
     # #6689: a malformed call (answer_type "unsupported") is a typed refusal, not a failure: it logs tool_status "unsupported" so the error share counts real failures only.
     if status == "error" and answer_type == "unsupported":
         status = "unsupported"
@@ -767,6 +854,40 @@ def get_canon_graph(node: str, depth: int = 2, country: str = "ireland") -> dict
     return _get(_api_path("/canon-graph", country), params={"node": node, "depth": depth})   # the route's payload, unchanged
 
 
+def get_insights(geography: str, country: str = "ireland") -> dict[str, Any]:
+    """Use when asked what stands out about one Irish county: outliers against the other counties, large period-on-period movers, breaks from its own history and its closest peer.
+    `geography` is a county id such as 'county:roscommon'. Records carry `claim_ids` (the series values each rests on), passed through unchanged. Source: GET /{country}/api/v1/insights."""
+    country = normalize_country(country)
+    if not isinstance(geography, str) or not geography.strip():
+        raise ArgumentError("get_insights() needs `geography` (a county id such as 'county:roscommon').")
+    return _get(_api_path("/insights", country), params={"geography": geography.strip()})   # the route's payload, unchanged: {geography, data_version, insights}
+
+
+GAP_MAX_CHARS = 80   # the server's agent_demand.GAP_MAX_CHARS; a repo test pins the two equal
+
+
+def report_gap(question: str, stat_key: str | None = None, area_id: str | None = None, country: str = "ireland") -> dict[str, Any]:
+    """#8483: tell StatsMapped, in at most 80 characters, what you wanted and it lacked. POST /{country}/api/v1/report-gap. Stores the day, country, install channel, the text and an
+    optional stat_key / area_id, nothing about the caller. Sends nothing when STATSMAPPED_NO_LOG or DO_NOT_TRACK is set."""
+    country = normalize_country(country)
+    text = " ".join(question.split()) if isinstance(question, str) else ""
+    if not text:
+        raise ArgumentError("report_gap() needs `question`: what you wanted and StatsMapped could not answer, at most 80 characters.")
+    if len(text) > GAP_MAX_CHARS:
+        raise ArgumentError(f"report_gap()'s `question` must be at most {GAP_MAX_CHARS} characters, got {len(text)}.")
+    if _opted_out():
+        return {"status": "not_sent", "note": "Nothing was sent: STATSMAPPED_NO_LOG or DO_NOT_TRACK is set."}
+    body: dict[str, Any] = {"question": text}
+    for key, value in (("stat_key", stat_key), ("area_id", area_id), ("client", _channel())):
+        if value:
+            body[key] = value
+    with httpx.Client(timeout=TIMEOUT_SECONDS, headers=_request_headers()) as http_client:
+        resp = http_client.post(f"{BASE_URL}{_api_path('/report-gap', country)}", json=body)
+    if resp.status_code >= 400:
+        raise StatsMappedAPIError(f"{resp.status_code} from report-gap", status_code=resp.status_code)
+    return resp.json()
+
+
 def get_planning_summary(council: str, country: str = "ireland") -> dict[str, Any]:
     """One Irish council's planning applications by year received, with source, licence, the last data date, a receipt, typed absences and plain notes. A council the national
     feed stopped carrying is `stopped_reporting` and its missing periods are typed absences, never zeros. `council` is a slug such as 'cork-city-council' (area ids come from
@@ -914,7 +1035,7 @@ def explain_metric(stat_key: str, country: str = "ireland") -> dict[str, Any]:
     /{country}/api/v1/stats/{stat_key}/explain.
     """
     note: dict[str, str] | None = None
-    if _measure_phrase(stat_key) in MEASURE_ALIASES:   # #4617 B: only a measure phrase is looked up; an exact key goes straight through as before
+    if _measure_phrase(stat_key) in MEASURE_ALIASES or str(stat_key).strip().lower() in STAT_KEY_ALIASES:   # #4617 B, #8471 item 4: only a measure phrase is looked up; an exact key goes straight through as before
         stat_key, note = resolve_measure(stat_key, country)
     try:
         result = _get(_api_path(f"/stats/{stat_key}/explain", country))
@@ -1022,9 +1143,27 @@ def rank_areas(stat_key: str, level: str | None = None,
     return rows
 
 
+# #8471 item 4: stat_key spellings an agent guesses, mapped to (registered key, caveat or None). Pure data, read by
+# resolve_stat_key_in (resolves) and resolve_measure_in (adds resolved_from_alias, resolved_to and the caveat to the reply).
+# An alias applies only when its target is in the country's catalogue and the spelling is not itself a registered key.
+STAT_KEY_ALIASES: dict[str, tuple[str, str | None]] = {
+    "median_price": ("sale_price", None),
+    "house_price": ("sale_price", None),
+    "unemployment_rate": ("live_register", "count, not a rate: Live Register counts people claiming, it is not the ILO unemployment rate."),
+}
+
+
+def _stat_key_alias(stat_key: str, keys: list[str]) -> tuple[str, str | None] | None:
+    """Pure. (target, caveat) when `stat_key` is an alias in STAT_KEY_ALIASES whose target is in `keys` and `stat_key` is not itself one."""
+    target = STAT_KEY_ALIASES.get(stat_key.strip().lower())
+    if target is None or stat_key in keys or target[0] not in keys:
+        return None
+    return target
+
+
 def resolve_stat_key_in(stat_key: str, stats: list[dict[str, Any]], country: str) -> str:
-    """Pure. The registered key a stat_key names: the key itself, the key with spaces for underscores, or the stat's own label,
-    case-folded. Anything else is an argument error that names every key the country tracks (#4617)."""
+    """Pure. The registered key a stat_key names: the key itself, the key with spaces for underscores, the stat's own label,
+    case-folded, or an alias in STAT_KEY_ALIASES. Anything else is an argument error that names every key the country tracks (#4617)."""
     country = normalize_country(country)
     entries = [s for s in stats if isinstance(s, dict) and s.get("key")]
     keys = [s["key"] for s in entries]
@@ -1037,7 +1176,12 @@ def resolve_stat_key_in(stat_key: str, stats: list[dict[str, Any]], country: str
         key = s["key"]
         if wanted in {key.lower(), key.lower().replace("_", " "), (s.get("label") or "").strip().lower()}:
             return key
-    raise ArgumentError(f"{stat_key!r} is not a stat {country!r} tracks. Valid stat_keys for {country!r}: {', '.join(keys)}.")
+    alias = _stat_key_alias(stat_key, keys)
+    if alias:
+        return alias[0]
+    hint = STAT_KEY_ALIASES.get(wanted)
+    named = f" The stat_key you want is probably {hint[0]!r}, which {country!r} does not track." if hint else ""
+    raise ArgumentError(f"{stat_key!r} is not a stat {country!r} tracks.{named} Valid stat_keys for {country!r}: {', '.join(keys)}.")
 
 
 def resolve_stat_key(stat_key: str, country: str = "ireland") -> str:
@@ -1053,6 +1197,13 @@ def resolve_measure_in(stat_key: str, stats: list[dict[str, Any]], country: str)
     """Pure. (key, note): the registered key `stat_key` names, and for a measure phrase in MEASURE_ALIASES the proxy fields
     {resolved_from, resolved_to, note} to put in the reply. A key or exact label resolves as resolve_stat_key_in does, with no note.
     A phrase whose target key is not in `stats` is not an alias: it falls through to resolve_stat_key_in's error, which names the keys."""
+    alias = _stat_key_alias(stat_key, [s["key"] for s in stats if isinstance(s, dict) and s.get("key")])
+    if alias:   # #8471 item 4: a guessed stat_key says which key it became, in a field a machine can read
+        key, caveat = alias
+        note = {"resolved_from_alias": stat_key, "resolved_to": key}
+        if caveat:
+            note["note"] = caveat
+        return key, note
     try:
         return resolve_stat_key_in(stat_key, stats, country), None
     except ArgumentError:

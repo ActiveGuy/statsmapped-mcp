@@ -63,9 +63,12 @@ def main() -> int:
 
     # --- annotations ---
     tools = asyncio.run(server.server.list_tools())
-    check("the server lists its ten tools", len(tools) == 10, [t.name for t in tools])
+    check("the server lists its twelve tools", len(tools) == 12, [t.name for t in tools])
     for t in tools:
         a = t.annotations
+        if t.name == "report_gap":   # #8483: the one tool that writes (one anonymous 80-character report), so it says so: not read-only, not destructive, not idempotent
+            check("report_gap is annotated as a non-destructive write", a is not None and a.read_only_hint is False and a.destructive_hint is False and a.idempotent_hint is False, a)
+            continue
         check(f"{t.name} is annotated read-only", a is not None and a.read_only_hint is True, a)
         check(f"{t.name} is annotated non-destructive and idempotent", a is not None and a.destructive_hint is False and a.idempotent_hint is True, a)
 

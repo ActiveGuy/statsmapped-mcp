@@ -46,7 +46,7 @@ equivalent `mcp.json`):
 
 ## Tools
 
-10 tools (consolidated from an original 9 -- `query_data` and `compare` are each one tool with a
+12 tools (consolidated from an original 9 -- `query_data` and `compare` are each one tool with a
 few modes, chosen by which arguments you give, rather than several near-identical single-purpose
 ones). Every tool takes a `country` argument (`"ireland"` or `"united-kingdom"`, default
 `"ireland"`) — Ireland and the UK track different datasets and geography levels, so call
@@ -111,8 +111,15 @@ ones). Every tool takes a `country` argument (`"ireland"` or `"united-kingdom"`,
   — the data-estate neighbours of one node in StatsMapped's knowledge graph (tables, columns, stats, sources, datasets),
   `depth` 1 to 5. Returns ids and kinds only, never an internal (seat, role or other ops) node, an edge or a provenance column.
   It refuses with `STALE` when the graph's freshness check is missing or old, rather than answering from a stale graph.
+- **`get_insights(geography, country="ireland")`**
+  — what stands out about one Irish county (`geography` such as `county:roscommon`): outliers against the other counties, large period-on-period movers, breaks from its own history and its closest peer.
+  Each record is a fixed-template sentence with `claim_ids` naming the series values it rests on. A county below the small-base floor returns an empty list; an unknown county is an error. Ireland only.
 - **`brief_me_on_county(county, limit=5, country="ireland")`**
   — one paragraph on one Irish county, with the figures behind it; each carries its source, date and caveat. An unknown county is an error, never an invented brief. Ireland only.
+- **`report_gap(question, stat_key=None, area_id=None, country="ireland")`**
+  — tell StatsMapped, in at most 80 characters, what you wanted and could not get. Stored: the day, the country, the install channel, your text and the optional `stat_key` / `area_id`;
+  no IP address, user agent, install id or other identifier. Text that looks personal (an email address, phone number, Eircode, PPS number, IBAN, secret or an instruction to a model) is dropped,
+  and the reply is the same either way. Counted by week, kept 90 days. The one tool that writes; sends nothing when `STATSMAPPED_NO_LOG` or `DO_NOT_TRACK` is set.
 
 **Citing an answer.** A single-figure answer (`query_data` with both arguments, `compare` with
 `pair_key`, `explain_metric`) carries `attribution`: the publisher's own required wording when the
