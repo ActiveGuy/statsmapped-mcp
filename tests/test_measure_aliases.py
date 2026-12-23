@@ -80,6 +80,7 @@ def outcome(fn):
 
 def run(fn, stats=IE_STATS):
     CATALOGUE["stats"] = stats
+    client.clear_stats_cache()   # #1374: each case swaps the /stats fixture, so none may read another case's cached catalogue
     with patch.object(client, "_get", side_effect=fake_get), patch.object(client, "log_tool_call", lambda *a, **k: None):
         return outcome(fn)
 

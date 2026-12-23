@@ -78,7 +78,12 @@ def main() -> int:
         stats = [{"key": "crime", "label": "Crime", "compatible_levels": ["county"]}, {"key": "cattle", "label": "Cattle", **RCPT}]
         with patch.object(client, "_get", return_value=copy.deepcopy(stats)):
             out = server.query_data()
-        check("mode 1 returns the stat listing unchanged", out == stats, str(out))
+        # #9817: every API field is kept as sent; the only addition is the generic citation where the API gave no
+        # attribution (never a receipt, never a guessed publisher).
+        kept = all(all(o.get(k) == v for k, v in orig.items()) for o, orig in zip(out, stats)) and len(out) == len(stats)
+        added = [set(o) - set(orig) for o, orig in zip(out, stats)]
+        check("mode 1 keeps every API field on the stat listing and invents no receipt",
+              kept and all(a <= {"attribution"} for a in added), str(out))
         check("mode 1 invents no receipt field for a stat the API sent none for", not any(f in out[0] for f in RCPT), str(out[0]))
     finally:
         quiet.stop()

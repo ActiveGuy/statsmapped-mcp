@@ -22,10 +22,12 @@ can do so without a code change.
 from __future__ import annotations
 
 import contextvars
+import copy
 import difflib
 import os
 import re
 import threading
+import time
 import uuid
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -339,12 +341,33 @@ def _with_candidates(detail: Any, body: Any) -> Any:
     return f"{detail} Candidates: {', '.join(names)}"
 
 
+def _try_instead_for(path: str) -> str:
+    """#6737: the call an agent should make next for a 4xx on `path`. Each tool route names its OWN call; only a route with no
+    hint of its own keeps the stat-list call (a bad tender `question` was being sent to the stat list, which cannot fix it)."""
+    if "/tender-context" in path:
+        return ("Call tender_context(question=<one of top_cpv_by_value, single_bid_rate_vs_national, recent_awards_over_value, "
+                "spend_with_county_context>, county='cork') with a valid question and county.")
+    if "/local-intelligence/" in path:
+        return ("Call local_intelligence(view='relative_performance', stat_key=<from list_stats>, years='2021,2022') "
+                "with a valid stat_key.")
+    if "/canon-graph" in path:
+        return "Call canon_graph(node='table:series') with a node the graph knows."
+    return f"Call {list_stats_call(_country_of_path(path))} to list the valid stat_keys, then retry with one of them."
+
+
+def _detail_code(body: Any) -> str | None:
+    """#6737: the machine code a FastAPI `detail` dict carries (e.g. `canon_graph_stale`), or None."""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail.get("code") if isinstance(detail, dict) else None
+
+
 def _get(path: str, params: dict[str, Any] | None = None) -> Any:
     url = f"{BASE_URL}{path}"
     with httpx.Client(timeout=TIMEOUT_SECONDS, headers=_request_headers()) as client:
         resp = client.get(url, params=params or {})
     if resp.status_code >= 400:
         detail = None
+        body: Any = None
         try:
             body = resp.json()
             detail = ((body.get("error") or {}).get("message")
@@ -354,9 +377,14 @@ def _get(path: str, params: dict[str, Any] | None = None) -> Any:
             detail = resp.text[:300]
         if resp.status_code < 500 and resp.status_code not in (408, 429):
             # #8471: a caller's mistake is a typed refusal that says what to call next, never a raw error.
-            try_instead = f"Call {list_stats_call(_country_of_path(path))} to list the valid stat_keys, then retry with one of them."
+            try_instead = _try_instead_for(path)
             raise UpstreamRefusal(f"{resp.status_code} from {path}: {detail}. Try instead: {try_instead}",
                                   status_code=resp.status_code, try_instead=try_instead)
+        if resp.status_code == 503 and _detail_code(body) == "canon_graph_stale":
+            # #6737: the hosted service has no fresh canon graph (its build is untracked); still an error, with the way out.
+            raise StatsMappedAPIError(
+                f"{resp.status_code} from {path}: the hosted service has no fresh canon graph ({detail}). "
+                "Use query_data instead.", status_code=resp.status_code)
         raise StatsMappedAPIError(
             f"{resp.status_code} from {path}: {detail}", status_code=resp.status_code)
     return resp.json()
@@ -463,6 +491,10 @@ def answer_type_for(result: Any = None, exc: BaseException | None = None) -> str
         return "empty"
     if isinstance(result, dict) and result.get("status") == "no_records":     # a planning summary for a council with no records at all
         return "empty"
+    if isinstance(result, dict):    # #12562: a dict with list-valued fields, all empty, is an empty answer (the rule empty_hint uses)
+        lists = [v for v in result.values() if isinstance(v, list)]
+        if lists and not any(lists):
+            return "empty"
     return "answered"
 
 
@@ -577,8 +609,12 @@ def _post_tool_call_event(tool_name: str, country: str, status: str, params: dic
         install_id = _get_install_id()
         if install_id:
             payload["install_id"] = install_id
-        with httpx.Client(timeout=_LOG_TIMEOUT_SECONDS,
-                          headers={"User-Agent": USER_AGENT, "X-MCP-Client": sanitise_client_name(client_name)}) as http_client:
+        headers = {"User-Agent": USER_AGENT, "X-MCP-Client": sanitise_client_name(client_name)}
+        # #4633: the hosted endpoint proves its rows are its own. Hosted only: a user's machine may hold an unrelated INTERNAL_API_SECRET, which must never be sent.
+        secret = os.environ.get("INTERNAL_API_SECRET")
+        if secret and channel == "hosted":
+            headers["X-Internal-Secret"] = secret
+        with httpx.Client(timeout=_LOG_TIMEOUT_SECONDS, headers=headers) as http_client:
             http_client.post(f"{BASE_URL}/{country}/api/events", json=payload)
     except Exception:
         # Never propagate -- see this function's own docstring above. Every
@@ -609,13 +645,52 @@ def log_tool_call(tool_name: str, country: str, status: str, params: dict | None
                      daemon=True).start()
 
 
+# #1374: the /stats catalogue is read once per country and reused for STATS_CACHE_TTL seconds in this process, so a second
+# rank_areas call (or any other tool that resolves a stat key) makes no extra /stats request. Keyed by the normalised country;
+# a failed fetch is never cached. Per process only: a restart, or clear_stats_cache() in a test, empties it.
+STATS_CACHE_TTL = 300.0
+_STATS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_STATS_CACHE_LOCK = threading.Lock()
+
+
+def clear_stats_cache() -> None:
+    """Empty the in-process /stats cache (tests, or a caller that must see a catalogue change now)."""
+    with _STATS_CACHE_LOCK:
+        _STATS_CACHE.clear()
+
+
 def list_datasets(country: str = "ireland") -> list[dict[str, Any]]:
     """Every stat StatsMapped tracks for one country -- key, label, which boundary
     levels it can be shown at. Ireland and the UK track different stats (18 vs.
     3 today), so this is genuinely per-country, not a shared catalogue filtered
-    after the fact. Source: GET /{country}/api/v1/stats.
+    after the fact. Source: GET /{country}/api/v1/stats. Every entry carries its own `attribution` string (and `licence`,
+    `licence_url`) from the API, so an agent can cite the publisher per stat (#9817).
+    Cached in process for STATS_CACHE_TTL seconds (#1374); each caller gets its own copy.
     """
-    return _get(_api_path("/stats", country))
+    key = normalize_country(country)
+    now = time.monotonic()
+    with _STATS_CACHE_LOCK:
+        hit = _STATS_CACHE.get(key) if isinstance(key, str) else None
+    if hit is not None and now - hit[0] < STATS_CACHE_TTL:
+        return copy.deepcopy(hit[1])
+    stats = carry_stat_attribution(_get(_api_path("/stats", country)))
+    if isinstance(key, str):
+        with _STATS_CACHE_LOCK:
+            _STATS_CACHE[key] = (now, copy.deepcopy(stats))
+    return stats
+
+
+def carry_stat_attribution(stats: Any) -> Any:
+    """#9817: each /stats entry keeps the API's `licence`, `licence_url` and `attribution`; an entry whose attribution is null (licence
+    "unresolved") gets the generic StatsMapped citation, never a guessed publisher. Pure; other fields and non-dict rows pass through."""
+    if not isinstance(stats, list):
+        return stats
+    out: list[Any] = []
+    for s in stats:
+        if isinstance(s, dict) and not s.get("attribution"):
+            s = {**s, "attribution": ATTRIBUTION}
+        out.append(s)
+    return out
 
 
 # #4537: each country's own primary boundary level, and the spellings an agent is likely to use for it. Kept here, not imported from the site's manifest, because this package is

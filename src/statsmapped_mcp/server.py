@@ -542,7 +542,8 @@ def local_intelligence(view: str = "relative_performance", stat_key: _StatKey = 
 
 
 @server.tool(annotations=_READ_ONLY)
-def tender_context(question: str, county: str, value_min: float | None = None, context_stat: str | None = None, limit: int = 5,
+def tender_context(question: Annotated[str, Field(description="One of \"top_cpv_by_value\", \"single_bid_rate_vs_national\", \"recent_awards_over_value\" (needs value_min), or \"spend_with_county_context\" (needs context_stat).", examples=["top_cpv_by_value"])],
+                   county: Annotated[str, Field(description="County name or id, as list_areas(level=\"county\") returns it.", examples=["cork", "county:cork"])], value_min: float | None = None, context_stat: str | None = None, limit: int = 5,
                    country: str = "ireland") -> dict[str, Any]:
     """Use when asked about public procurement in one Irish county: its biggest contract categories, its single-bid rate against the national rate, its recent large awards, or its tender spend beside one county context series.
 
@@ -564,8 +565,18 @@ def tender_context(question: str, county: str, value_min: float | None = None, c
     return result
 
 
+# #12441 (refs #6737): canon_graph answers only where the canon heartbeat can exist. On the hosted service there is no canon.sqlite or
+# kg_check heartbeat, so every call was a 503 canon_graph_stale and 5 of 6 recent canon errors. A hosted run (STATSMAPPED_MCP_CHANNEL=hosted)
+# lists the tool only when STATSMAPPED_CANON_HEARTBEAT names a file that exists; a local or pypi run always lists it. The function is never
+# deleted, so the tool returns the moment the heartbeat exists (checked at process start).
+def canon_graph_listed(channel: str | None, heartbeat_path: str | None) -> bool:
+    if channel != "hosted":
+        return True
+    return bool(heartbeat_path) and os.path.isfile(heartbeat_path)
+
+
 @server.tool(annotations=_READ_ONLY)
-def canon_graph(node: str, depth: int = 2, country: str = "ireland") -> dict[str, Any]:
+def canon_graph(node: Annotated[str, Field(description="Data-estate node id: a table, column, stat, source or dataset id, as table:series.", examples=["table:series"])], depth: int = 2, country: str = "ireland") -> dict[str, Any]:
     """Use when asked what a data-estate node is connected to: a table, column, stat, source or dataset id, for example "table:series".
 
     `depth` is 1 to 5 hops (default 2). Returns the id and kind of each connected data-estate node, once each, never an internal node, an edge or a provenance column.
@@ -581,6 +592,10 @@ def canon_graph(node: str, depth: int = 2, country: str = "ireland") -> dict[str
         raise
     client.log_tool_call("canon_graph", country, "success", client.demand_params(), client.answer_type_for(result), int((time.monotonic() - _t0) * 1000))
     return result
+
+
+if not canon_graph_listed(client._channel(), os.environ.get("STATSMAPPED_CANON_HEARTBEAT")):
+    server.remove_tool("canon_graph")
 
 
 @server.tool(annotations=_READ_ONLY)
@@ -653,7 +668,7 @@ def _brief_sentence(area_name: str, fig: dict[str, Any]) -> str:
 
 
 @server.tool(annotations=_READ_ONLY)
-def brief_me_on_county(county: str, limit: int = 5, country: str = "ireland") -> dict[str, Any]:
+def brief_me_on_county(county: Annotated[str, Field(description="County name or id, as list_areas(level=\"county\") returns it.", examples=["cork", "county:cork"])], limit: int = 5, country: str = "ireland") -> dict[str, Any]:
     """Use when asked for a short briefing on one Irish county; for one dataset's full history use `query_data`, for a ranking use `compare`.
 
     `county` is a name or id such as "Kerry" or "county:kerry"; an unknown county is refused with an error, never an invented brief. `limit` is 1 to 10 (default 5) figures.
